@@ -103,6 +103,34 @@ class Database:
                 await db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_trips_driver_username ON trips (driver_username)"
                 )
+                await db.execute("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_trips_document_package_number
+                    ON trips (json_extract(data, '$.document_package_number'))
+                """)
+                await db.execute("""
+                    WITH unnumbered AS (
+                        SELECT trip_id,
+                            ROW_NUMBER() OVER (
+                                ORDER BY julianday(json_extract(data, '$.created_at')), rowid
+                            ) + (
+                                SELECT COALESCE(MAX(json_extract(data, '$.document_package_number')), 0)
+                                FROM trips
+                            ) AS package_number
+                        FROM trips
+                        WHERE json_extract(data, '$.document_package_number') IS NULL
+                    )
+                    UPDATE trips
+                    SET data = json_set(data, '$.document_package_number', unnumbered.package_number)
+                    FROM unnumbered WHERE unnumbered.trip_id = trips.trip_id
+                """)
+                await db.execute("""
+                    UPDATE operations
+                    SET result = json_set(result, '$.document_package_number',
+                        json_extract(trips.data, '$.document_package_number'))
+                    FROM trips
+                    WHERE trips.trip_id = json_extract(result, '$.trip_id')
+                        AND json_extract(result, '$.document_package_number') IS NULL
+                """)
                 await db.commit()
             self._initialized = True
 

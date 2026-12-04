@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -202,33 +203,63 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_id_database_migration_preserves_trip_and_idempotency(self):
         path = Path(self.temp) / "legacy.sqlite"
-        legacy = TripFields(destination="Казань", price="45000").model_dump(mode="json")
+        fields = TripFields(destination="Казань", price="45000", vat_terms="без НДС")
+        legacy = fields.model_dump(mode="json")
+        legacy.update(currency="RUB", payment_terms=None, payment_due_from=None)
+        identity = json.dumps([101, 101, 1, "create_trip", None, legacy], sort_keys=True, ensure_ascii=False)
+        operation_key = hashlib.sha256(identity.encode()).hexdigest()
         legacy.update(
             trip_id="TR-OLD",
             driver_user_id=101,
             created_at=self.now.isoformat(),
             updated_at=self.now.isoformat(),
         )
+        earlier = {
+            **legacy,
+            "trip_id": "TR-EARLIER",
+            "created_at": (self.now - timedelta(days=1)).isoformat(),
+            "payment_terms": "10 дней",
+            "payment_due_from": "выгрузка",
+        }
         with closing(sqlite3.connect(path)) as db, db:
             db.execute(
                 "CREATE TABLE trips (trip_id TEXT PRIMARY KEY, driver_user_id INTEGER NOT NULL, data TEXT NOT NULL)"
             )
             db.execute("INSERT INTO trips VALUES (?, ?, ?)", ("TR-OLD", 101, json.dumps(legacy)))
+            db.execute("INSERT INTO trips VALUES (?, ?, ?)", ("TR-EARLIER", 101, json.dumps(earlier)))
             db.execute("CREATE TABLE operations (operation_key TEXT PRIMARY KEY, result TEXT NOT NULL)")
-            db.execute("INSERT INTO operations VALUES (?, ?)", ("old-operation", json.dumps(legacy)))
+            db.execute("INSERT INTO operations VALUES (?, ?)", (operation_key, json.dumps(legacy)))
         database = Database(path)
         trips = TripRepository(database, "@TEST_DRIVER")
-        found = await trips.find(actor=self.access.require(101, "test_driver"))
+        driver = self.access.require(101, "test_driver")
+        found = await trips.find(actor=driver)
         self.assertEqual(found[0]["trip_id"], "TR-OLD")
         self.assertEqual(found[0]["driver_user_id"], 101)
         self.assertEqual(found[0]["driver_username"], "test_driver")
         self.assertEqual(found[0]["price"], "45000.00")
+        self.assertEqual(found[0]["vat_terms"], "без НДС")
+        self.assertTrue({"currency", "payment_terms", "payment_due_from"}.isdisjoint(found[1]))
+        self.assertEqual([trip["document_package_number"] for trip in found], [2, 1])
         async with database.connect() as db, db.execute("SELECT result FROM operations") as cursor:
-            self.assertEqual(json.loads((await cursor.fetchone())[0])["driver_username"], "test_driver")
+            result = json.loads((await cursor.fetchone())[0])
+            self.assertEqual(result["driver_username"], "test_driver")
+            self.assertEqual(result["document_package_number"], 2)
+        replay = await trips.save(actor=driver, chat_id=101, message_id=1, fields=fields)
+        self.assertEqual(replay.model_dump(mode="json"), found[0])
+        await trips.save(
+            actor=driver, chat_id=101, message_id=2, fields=TripFields(comment="Уточнён"), trip_id="TR-EARLIER",
+        )
+        async with database.connect() as db, db.execute("SELECT old_value FROM audit_log") as cursor:
+            archived = json.loads((await cursor.fetchone())[0])
+            self.assertEqual(archived["payment_terms"], "10 дней")
+            self.assertEqual(archived["payment_due_from"], "выгрузка")
         # Initializing under another configuration must not reassign migrated trips.
         changed = TripRepository(Database(path), "another_driver")
         self.assertEqual(await changed.find(actor=Actor(303, Role.DRIVER, "another_driver")), [])
-        self.assertEqual(len(await changed.find(actor=self.access.require(202, "test_admin"))), 1)
+        admin = self.access.require(202, "test_admin")
+        self.assertEqual([trip["document_package_number"] for trip in await changed.find(actor=admin)], [2, 1])
+        created = await changed.save(actor=admin, chat_id=202, message_id=1, fields=TripFields(origin="Киров"))
+        self.assertEqual(created.document_package_number, 3)
 
     async def test_interrupted_delivery_starts_fresh_context_without_replaying(self):
         old = await self.conversations.begin_message(101, 101, 1, self.now)
@@ -407,6 +438,29 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         found = await self.trips.find(actor=self.access.require(101, "test_driver"))
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["price"], "45000.00")
+        self.assertEqual(found[0]["document_package_number"], 1)
+
+    async def test_parallel_trip_creations_share_one_document_package_sequence(self):
+        driver = self.access.require(101, "test_driver")
+        admin = self.access.require(202, "test_admin")
+        other = TripRepository(Database(self.path), "test_driver")
+        await self.trips.initialize()
+        await other.initialize()
+        fields = TripFields(destination="Казань")
+        first, second, replay = await asyncio.gather(
+            self.trips.save(actor=driver, chat_id=101, message_id=1, fields=fields),
+            other.save(actor=admin, chat_id=202, message_id=1, fields=fields),
+            other.save(actor=driver, chat_id=101, message_id=1, fields=fields),
+        )
+        self.assertEqual(first, replay)
+        self.assertEqual({first.document_package_number, second.document_package_number}, {1, 2})
+
+        updated = await other.save(
+            actor=admin, chat_id=202, message_id=2, fields=TripFields(status="cancelled"), trip_id=first.trip_id,
+        )
+        self.assertEqual(updated.document_package_number, first.document_package_number)
+        third = await self.trips.save(actor=driver, chat_id=101, message_id=2, fields=fields)
+        self.assertEqual(third.document_package_number, 3)
 
     async def test_reset_command_clears_history_and_keeps_trips(self):
         driver = self.access.require(101, "test_driver")
@@ -621,7 +675,10 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
             ("create_trip", {"fields": {}}),
             ("create_trip", {"fields": {"origin": None}}),
             ("create_trip", {"fields": {"comment": "  "}}),
-            ("create_trip", {"fields": {"currency": "USD", "status": "draft"}}),
+            ("create_trip", {"fields": {"status": "draft"}}),
+            ("create_trip", {"fields": {"destination": "Казань", "currency": "RUB"}}),
+            ("create_trip", {"fields": {"destination": "Казань", "payment_terms": "10 дней"}}),
+            ("create_trip", {"fields": {"destination": "Казань", "payment_due_from": "выгрузка"}}),
         ]
         self.model.replies = [
             AIMessage(content="", tool_calls=[

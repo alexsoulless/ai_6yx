@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -15,6 +15,8 @@ class LLMReply:
 
 
 TripStatus = Literal["draft", "planned", "in_progress", "completed", "cancelled"]
+
+LEGACY_TRIP_FIELD_DEFAULTS = {"currency": "RUB", "payment_terms": None, "payment_due_from": None}
 
 
 class TripFields(BaseModel):
@@ -30,11 +32,8 @@ class TripFields(BaseModel):
     actual_loading_date: date | None = None
     actual_unloading_date: date | None = None
     price: Decimal | None = Field(default=None, ge=0, max_digits=15, decimal_places=2)
-    currency: str = Field(default="RUB", pattern=r"^[A-Z]{3}$")
     vat_terms: str | None = None
     contract: str | None = None
-    payment_terms: str | None = None
-    payment_due_from: str | None = None
     status: TripStatus = "draft"
     comment: str | None = None
 
@@ -46,10 +45,18 @@ class TripFields(BaseModel):
 
 class Trip(TripFields):
     trip_id: str
+    document_package_number: int = Field(gt=0)
     driver_username: str
     driver_user_id: int | None = None
     created_at: datetime
     updated_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_legacy_trip(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return {name: value for name, value in data.items() if name not in LEGACY_TRIP_FIELD_DEFAULTS}
+        return data
 
     @model_validator(mode="after")
     def validate_dates_and_status(self) -> "Trip":

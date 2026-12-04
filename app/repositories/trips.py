@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.access import Actor, Role, normalize_username
-from app.models import Trip, TripFields
+from app.models import LEGACY_TRIP_FIELD_DEFAULTS, Trip, TripFields
 from app.repositories.database import Database
 
 
@@ -34,9 +34,10 @@ class TripRepository:
                     data = json.loads(row["data"])
                     data["driver_username"] = self.driver_username
                     trip = Trip.model_validate(data)
+                    data.update(trip.model_dump(mode="json"))
                     await db.execute(
                         "UPDATE trips SET driver_username = ?, data = ? WHERE trip_id = ?",
-                        (self.driver_username, trip.model_dump_json(), trip.trip_id),
+                        (self.driver_username, json.dumps(data, ensure_ascii=False), trip.trip_id),
                     )
                 await db.execute(
                     """UPDATE operations SET result = json_set(result, '$.driver_username', ?)
@@ -68,13 +69,15 @@ class TripRepository:
         if not updating and not any(
             value is not None and value != ""
             for name, value in changes.items()
-            if name not in {"currency", "status"}
+            if name != "status"
         ):
             raise ValueError("Укажите хотя бы одно известное поле рейса.")
         await self.initialize()
         action = "update_trip" if updating else "create_trip"
+        # Keep retries compatible with keys generated from the old create defaults.
+        operation_changes = changes if updating else LEGACY_TRIP_FIELD_DEFAULTS | changes
         identity = json.dumps(
-            [actor.user_id, chat_id, message_id, action, trip_id, changes],
+            [actor.user_id, chat_id, message_id, action, trip_id, operation_changes],
             sort_keys=True,
             ensure_ascii=False,
         )
@@ -82,12 +85,14 @@ class TripRepository:
         async with self.database.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             old: Trip | None = None
+            old_json: str | None = None
             if trip_id is not None:
                 async with db.execute("SELECT data FROM trips WHERE trip_id = ?", (trip_id,)) as cursor:
                     row = await cursor.fetchone()
                 if row is None:
                     raise ValueError("Рейс не найден. Уточните идентификатор.")
-                old = Trip.model_validate_json(row[0])
+                old_json = row[0]
+                old = Trip.model_validate_json(old_json)
                 self._require_access(actor, old)
             async with db.execute(
                 "SELECT result FROM operations WHERE operation_key = ?",
@@ -105,9 +110,16 @@ class TripRepository:
                     data["driver_user_id"] = actor.user_id
                 trip = Trip.model_validate(data)
             else:
+                # The write transaction serializes allocation with other trip creations.
+                async with db.execute("""
+                    SELECT COALESCE(MAX(json_extract(data, '$.document_package_number')), 0) + 1
+                    FROM trips
+                """) as cursor:
+                    (document_package_number,) = await cursor.fetchone()
                 trip = Trip(
                     **changes,
                     trip_id=f"TR-{uuid4().hex[:12].upper()}",
+                    document_package_number=document_package_number,
                     driver_username=self.driver_username,
                     driver_user_id=actor.user_id if actor.role == Role.DRIVER else None,
                     created_at=now,
@@ -134,7 +146,7 @@ class TripRepository:
                     message_id,
                     action,
                     trip.trip_id,
-                    old.model_dump_json() if old else None,
+                    old_json,
                     trip.model_dump_json(),
                     now.isoformat(),
                 ),
