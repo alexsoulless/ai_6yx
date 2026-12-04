@@ -13,7 +13,7 @@ from aiogram import Bot
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import GetChat, SendMessage
-from aiogram.types import Chat, ForceReply, Message, MessageEntity, User
+from aiogram.types import Chat, Message, MessageEntity, ReplyKeyboardRemove, User
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -23,10 +23,8 @@ from pydantic import Field, ValidationError
 from app.access import AccessPolicy, Actor, Role
 from app.bot.formatters import format_llm_reply
 from app.bot.handlers import (
-    CHANGE_TIMEOUT_BUTTON,
+    ERROR_MESSAGE,
     PROCESSING_MESSAGE,
-    RESET_BUTTON,
-    SHOW_TIMEOUT_BUTTON,
     AccessMiddleware,
     llm_message,
     router,
@@ -152,7 +150,6 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.service = self.make_service()
         await self.say("Снова", message=3)
         self.assertEqual(len(self.model.seen[-1]), 2)
-        self.assertEqual(await self.conversations.get_timeout(), 1800)
 
     async def test_context_is_isolated_by_user_and_chat(self):
         self.model.replies = [AIMessage(content="Ответ") for _ in range(3)]
@@ -241,7 +238,7 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(current.is_new)
         self.assertNotEqual(current.conversation_id, old.conversation_id)
 
-    async def send_session_control(self, text, *, user=101, message=1, prompt=None):
+    async def send_session_control(self, text, *, user=101, message=1):
         bot = Bot(token="123456789:test-token")
         self.addAsyncCleanup(bot.session.close)
         chat = Chat(id=user, type=ChatType.PRIVATE)
@@ -255,13 +252,6 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
             ),
             text=text,
             entities=[MessageEntity(type="bot_command", offset=0, length=len(text))] if text.startswith("/") else None,
-            reply_to_message=Message(
-                message_id=1000,
-                date=self.now,
-                chat=chat,
-                from_user=User(id=bot.id, is_bot=True, first_name="Bot"),
-                text=prompt,
-            ) if prompt else None,
         ).as_(bot)
         with (
             patch.object(bot.session, "make_request", new=AsyncMock(return_value=event)) as send,
@@ -274,43 +264,12 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         llm_answer.assert_not_awaited()
         return [call.args[1] for call in send.await_args_list]
 
-    async def test_driver_can_view_timeout_but_cannot_change_it(self):
-        menu, = await self.send_session_control("/start")
-        self.assertEqual(
-            [[button.text for button in row] for row in menu.reply_markup.keyboard],
-            [[SHOW_TIMEOUT_BUTTON, RESET_BUTTON]],
-        )
-        shown, = await self.send_session_control(SHOW_TIMEOUT_BUTTON, message=2)
-        self.assertIn("1800", shown.text)
-        denied, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, message=3)
-        self.assertIn("администратору", denied.text)
-        prompt, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, user=202)
-        denied, = await self.send_session_control("60", message=4, prompt=prompt.text)
-        self.assertIn("администратору", denied.text)
-        self.assertEqual(await self.conversations.get_timeout(), 1800)
-
-    async def test_admin_timeout_button_validates_and_persists_for_every_user(self):
-        self.model.replies = [
-            AIMessage(content="Старый диалог"),
-            AIMessage(content="Новая сессия"),
-        ]
-        await self.say()
-        menu, = await self.send_session_control("/start", user=202)
-        self.assertEqual(menu.reply_markup.keyboard[-1][0].text, CHANGE_TIMEOUT_BUTTON)
-        prompt, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, user=202, message=2)
-        self.assertIsInstance(prompt.reply_markup, ForceReply)
-        retry, = await self.send_session_control("0", user=202, message=3, prompt=prompt.text)
-        self.assertIsInstance(retry.reply_markup, ForceReply)
-        self.assertEqual(await self.conversations.get_timeout(), 1800)
-        confirmation, = await self.send_session_control("60", user=202, message=4, prompt=retry.text)
-        self.assertIn("60", confirmation.text)
-        self.assertEqual(await self.send_session_control("60", user=202, message=4, prompt=retry.text), [])
-        self.assertEqual(await ConversationRepository(Database(self.path)).get_timeout(), 60)
-        self.now += timedelta(seconds=60)
-        await self.say("Да", message=2)
-        self.assertEqual(len(self.model.seen[-1]), 2)
-        async with self.db.connect() as db, db.execute("SELECT action FROM audit_log") as cursor:
-            self.assertEqual([row[0] for row in await cursor.fetchall()], ["set_timeout"])
+    async def test_start_removes_session_keyboard_for_driver_and_admin(self):
+        for user in (101, 202):
+            with self.subTest(user=user):
+                menu, = await self.send_session_control("/start", user=user)
+                self.assertIsInstance(menu.reply_markup, ReplyKeyboardRemove)
+                self.assertIn("/reset", menu.text)
 
     async def test_agent_has_no_session_tools(self):
         self.assertEqual({tool.name for tool in self.tools}, {"create_trip", "update_trip", "find_trips"})
@@ -449,36 +408,98 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["price"], "45000.00")
 
-    async def test_reset_button_clears_history_and_keeps_trips(self):
+    async def test_reset_command_clears_history_and_keeps_trips(self):
+        driver = self.access.require(101, "test_driver")
         await self.trips.save(
-            actor=self.access.require(101, "test_driver"),
-            chat_id=101,
-            message_id=99,
-            fields=TripFields(destination="Казань"),
+            actor=driver, chat_id=101, message_id=99, fields=TripFields(destination="Казань"),
         )
         self.model.replies = [AIMessage(content="Старый диалог"), AIMessage(content="Новый диалог")]
         await self.say("Старый запрос")
-        reply, = await self.send_session_control(RESET_BUTTON, message=2)
+        reply, = await self.send_session_control("/reset", message=2)
         self.assertIn("очищен", reply.text)
+        self.assertIsInstance(reply.reply_markup, ReplyKeyboardRemove)
         await self.say(message=3)
-        self.assertEqual(len(self.model.seen[-1]), 2)
-        self.assertEqual(len(await self.trips.find(actor=self.access.require(101, "test_driver"))), 1)
-        self.assertEqual(await self.send_session_control(RESET_BUTTON, message=2), [])
-        reply, = await self.send_session_control("/reset", message=4)
-        self.assertIn("очищен", reply.text)
+        self.assertEqual([m.type for m in self.model.seen[-1]], ["system", "human"])
+        self.assertEqual(len(await self.trips.find(actor=driver)), 1)
+        self.assertEqual(await self.send_session_control("/reset", message=2), [])
 
     async def test_failed_llm_does_not_lose_committed_trip_or_resume_pending_tools(self):
         self.model.replies = [
+            AIMessage(content="Готов к работе"),
             tool_call("create_trip", {"fields": {"destination": "Казань"}}),
             RuntimeError("LLM unavailable"),
-            AIMessage(content="Свежий диалог"),
+            TimeoutError(),
+            AIMessage(content="Проверю"),
+            AIMessage(content="Продолжаем"),
         ]
+        await self.say("Начнём")
         with self.assertRaisesRegex(RuntimeError, "unavailable"):
-            await self.say()
-        self.assertIsNone(await self.say())
-        await self.say(message=2)
-        self.assertEqual(len(self.model.seen[-1]), 2)
+            await self.say("Добавь рейс в Казань", message=2)
+        self.assertIsNone(await self.say(message=2))
+        with self.assertRaises(TimeoutError):
+            await self.say("Рейс записан?", message=3)
+        self.conversations = ConversationRepository(Database(self.path))
+        self.service = self.make_service()
+        await self.say("Проверь рейс", message=4)
+        _, opening, answer, first, error, second, timeout, latest = self.model.seen[-1]
+        self.assertEqual([m.text for m in (opening, answer, first, second, latest)], [
+            "Начнём", "Готов к работе", "Добавь рейс в Казань", "Рейс записан?", "Проверь рейс",
+        ])
+        self.assertIn("LLM не ответила", error.text)
+        self.assertIn("LLM_ERROR", error.text)
+        self.assertNotIn("LLM unavailable", error.text)
+        self.assertIn("TIMEOUT", timeout.text)
+        self.assertFalse(any(isinstance(m, AIMessage) and m.tool_calls for m in self.model.seen[-1]))
+        await self.say("Что дальше?", message=5)
+        self.assertEqual(self.model.seen[-1].count(first), 1)
+        self.assertEqual(self.model.seen[-1].count(timeout), 1)
         self.assertEqual(len(await self.trips.find(actor=self.access.require(101, "test_driver"))), 1)
+
+    async def test_interrupted_first_turn_is_recovered_after_restart(self):
+        self.model.replies = [RuntimeError("LLM unavailable"), AIMessage(content="Продолжаем")]
+        # Leave the claim in processing, as when the process exits during inference.
+        with patch.object(self.conversations, "fail_message", new=AsyncMock()), self.assertRaises(RuntimeError):
+            await self.say("Первый запрос")
+        self.conversations = ConversationRepository(Database(self.path))
+        self.service = self.make_service()
+        self.assertIsNone(await self.say())
+        await self.say("Продолжим", message=2)
+        _, first, interruption, latest = self.model.seen[-1]
+        self.assertEqual(first.text, "Первый запрос")
+        self.assertIn("INTERRUPTED", interruption.text)
+        self.assertEqual(latest.text, "Продолжим")
+
+    async def test_unanswered_turns_stay_in_their_original_session(self):
+        for user, reset in ((101, True), (202, False)):
+            with self.subTest(reset=reset):
+                self.model.replies = [RuntimeError("LLM unavailable"), AIMessage(content="Новый диалог")]
+                with self.assertRaises(RuntimeError):
+                    await self.say("Прерванный запрос", user=user)
+                if reset:
+                    await self.send_session_control("/reset", user=user, message=2)
+                else:
+                    self.now += timedelta(seconds=1800)
+                await self.say("Новый запрос", user=user, message=3)
+                self.assertEqual([m.type for m in self.model.seen[-1]], ["system", "human"])
+
+    async def test_telegram_sends_generic_error_when_model_fails(self):
+        bot = Bot(token="123456789:test-token")
+        self.addAsyncCleanup(bot.session.close)
+        message = Message(
+            message_id=1,
+            date=self.now,
+            chat=Chat(id=101, type=ChatType.PRIVATE),
+            from_user=User(id=101, username="test_driver", is_bot=False, first_name="User"),
+            text="Рейс в Казань",
+        ).as_(bot)
+        self.model.replies = [RuntimeError("internal provider error")]
+        with (
+            patch.object(bot.session, "make_request", return_value=message) as send,
+            self.assertLogs("app.bot.handlers", level="ERROR"),
+        ):
+            await llm_message(message, self.service, self.now, ReplyDelivery(bot, self.conversations, self.access))
+        texts = [call.args[1].text for call in send.await_args_list if isinstance(call.args[1], SendMessage)]
+        self.assertEqual(texts, [PROCESSING_MESSAGE, ERROR_MESSAGE])
 
     async def test_model_and_tool_limits_and_deadline(self):
         self.service = self.make_service(max_model_calls=1)

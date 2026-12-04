@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tracing = ["langfuse>=3,<4"]
+tracing = ["langfuse>=5.3,<6"]
 
 [dependency-groups]
 dev = ["ruff>=0.11,<1"]

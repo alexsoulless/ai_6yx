@@ -10,9 +10,19 @@ from app.repositories.database import Database
 
 
 @dataclass(frozen=True)
+class UnansweredMessage:
+    message_id: int
+    text: str
+    message_time: str
+    checkpoint_id: str | None
+    failure_code: str
+
+
+@dataclass(frozen=True)
 class Conversation:
     conversation_id: str
     is_new: bool
+    unanswered: tuple[UnansweredMessage, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,11 +57,13 @@ class ConversationRepository:
         received_at: datetime,
         *,
         control: Literal["start", "reset"] | None = None,
+        text: str | None = None,
+        message_time: str | None = None,
     ) -> Conversation | None:
         """Claim delivery and update the conversation pointer atomically.
 
         Start and reset finish here. Ordinary messages are marked as processing
-        until the reply is saved. An interrupted request is never replayed.
+        until the reply is saved. Persist the input before invoking the graph.
         """
         await self.initialize()
         now = received_at.astimezone(UTC)
@@ -67,10 +79,14 @@ class ConversationRepository:
             # checkpoint can contain pending tool calls and must not be resumed.
             cursor = await db.execute(
                 """UPDATE processed_messages SET status = 'interrupted'
-                WHERE chat_id = ? AND user_id = ? AND message_id != ? AND status = 'processing'""",
+                WHERE chat_id = ? AND user_id = ? AND message_id != ? AND status = 'processing'
+                RETURNING NOT EXISTS (
+                    SELECT 1 FROM unanswered_messages AS u
+                    WHERE u.chat_id = processed_messages.chat_id AND u.message_id = processed_messages.message_id
+                )""",
                 (chat_id, user_id, message_id),
             )
-            interrupted = cursor.rowcount > 0
+            lost_input = any(record[0] for record in await cursor.fetchall())
             async with db.execute(
                 "SELECT * FROM conversation_sessions WHERE chat_id = ? AND user_id = ?",
                 (chat_id, user_id),
@@ -81,7 +97,7 @@ class ConversationRepository:
             ) as cursor:
                 timeout = int((await cursor.fetchone())[0])
             last = datetime.fromisoformat(row["last_user_at"]) if row else now
-            is_new = control == "reset" or row is None or interrupted or (now - last).total_seconds() >= timeout
+            is_new = control == "reset" or row is None or lost_input or (now - last).total_seconds() >= timeout
             conversation_id = self._new_id(chat_id, user_id) if is_new else row["conversation_id"]
             await db.execute(
                 """INSERT INTO conversation_sessions VALUES (?, ?, ?, ?, ?)
@@ -96,31 +112,79 @@ class ConversationRepository:
                     max(now, last).isoformat(),
                 ),
             )
+            unanswered = ()
+            if text is not None:
+                async with db.execute(
+                    """SELECT message_id, text, message_time, checkpoint_id, failure_code
+                    FROM unanswered_messages WHERE conversation_id = ? ORDER BY rowid""",
+                    (conversation_id,),
+                ) as cursor:
+                    unanswered = tuple(UnansweredMessage(**record) for record in await cursor.fetchall())
+                await db.execute(
+                    """INSERT INTO unanswered_messages (chat_id, message_id, conversation_id, text, message_time)
+                    VALUES (?, ?, ?, ?, ?)""",
+                    (chat_id, message_id, conversation_id, text, message_time or now.isoformat()),
+                )
             await db.commit()
-        return Conversation(conversation_id, is_new)
+        return Conversation(conversation_id, is_new, unanswered)
+
+    async def remember_checkpoint(self, chat_id: int, message_id: int, checkpoint_id: str) -> None:
+        """Pin the history before the first unanswered turn can write partial state."""
+        async with self.database.connect() as db:
+            await db.execute(
+                """UPDATE unanswered_messages SET checkpoint_id = ?
+                WHERE chat_id = ? AND message_id = ? AND checkpoint_id IS NULL""",
+                (checkpoint_id, chat_id, message_id),
+            )
+            await db.commit()
 
     async def finish_message(
         self,
         chat_id: int,
         message_id: int,
         *,
-        failed: bool = False,
-        pending_reply: PendingReply | None = None,
-    ) -> None:
+        pending_reply: PendingReply,
+        conversation_id: str,
+        checkpoint_thread_id: str,
+    ) -> bool:
         async with self.database.connect() as db:
-            await db.execute(
-                "UPDATE processed_messages SET status = ? WHERE chat_id = ? AND message_id = ?",
-                ("failed" if failed else "done", chat_id, message_id),
+            cursor = await db.execute(
+                """UPDATE processed_messages SET status = 'done'
+                WHERE chat_id = ? AND message_id = ? AND status = 'processing'""",
+                (chat_id, message_id),
             )
-            if pending_reply is not None:
-                actor = pending_reply.actor
+            if cursor.rowcount == 0:
+                return False
+            actor = pending_reply.actor
+            if checkpoint_thread_id != conversation_id:
                 await db.execute(
-                    """INSERT INTO pending_replies (chat_id, message_id, user_id, username, role, thread_id, reply)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        chat_id, message_id, actor.user_id, actor.username, actor.role.value,
-                        pending_reply.thread_id, json.dumps(asdict(pending_reply.reply), ensure_ascii=False),
-                    ),
+                    """UPDATE conversation_sessions SET conversation_id = ?
+                    WHERE chat_id = ? AND user_id = ? AND conversation_id = ?""",
+                    (checkpoint_thread_id, chat_id, actor.user_id, conversation_id),
+                )
+            await db.execute("DELETE FROM unanswered_messages WHERE conversation_id = ?", (conversation_id,))
+            await db.execute(
+                """INSERT INTO pending_replies (chat_id, message_id, user_id, username, role, thread_id, reply)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    chat_id, message_id, actor.user_id, actor.username, actor.role.value,
+                    pending_reply.thread_id, json.dumps(asdict(pending_reply.reply), ensure_ascii=False),
+                ),
+            )
+            await db.commit()
+        return True
+
+    async def fail_message(self, chat_id: int, message_id: int, failure_code: str) -> None:
+        async with self.database.connect() as db:
+            cursor = await db.execute(
+                """UPDATE processed_messages SET status = 'failed'
+                WHERE chat_id = ? AND message_id = ? AND status = 'processing'""",
+                (chat_id, message_id),
+            )
+            if cursor.rowcount:
+                await db.execute(
+                    "UPDATE unanswered_messages SET failure_code = ? WHERE chat_id = ? AND message_id = ?",
+                    (failure_code, chat_id, message_id),
                 )
             await db.commit()
 
@@ -172,78 +236,6 @@ class ConversationRepository:
                 (retry_at.isoformat(), chat_id, message_id),
             )
             await db.commit()
-
-    async def rotate(self, chat_id: int, user_id: int) -> str:
-        """Change only the conversation pointer; never refresh last_user_at."""
-        async with self.database.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
-            async with db.execute(
-                "SELECT conversation_id FROM conversation_sessions WHERE chat_id = ? AND user_id = ?",
-                (chat_id, user_id),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row is None:
-                raise ValueError("Активный диалог не найден.")
-            await db.execute(
-                "UPDATE conversation_sessions SET conversation_id = ? WHERE chat_id = ? AND user_id = ?",
-                (self._new_id(chat_id, user_id), chat_id, user_id),
-            )
-            await db.commit()
-            return str(row[0])
-
-    async def get_timeout(self) -> int:
-        await self.initialize()
-        async with (
-            self.database.connect() as db,
-            db.execute("SELECT value FROM app_settings WHERE key = 'session_timeout_seconds'") as cursor,
-        ):
-            return int((await cursor.fetchone())[0])
-
-    async def set_timeout(
-        self,
-        seconds: int,
-        *,
-        actor: Actor,
-        chat_id: int,
-        message_id: int,
-    ) -> bool:
-        actor.require_admin()
-        if isinstance(seconds, bool) or not isinstance(seconds, int) or seconds <= 0:
-            raise ValueError("Таймаут должен быть целым положительным числом секунд.")
-        await self.initialize()
-        now = datetime.now(UTC).isoformat()
-        async with self.database.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cursor = await db.execute(
-                "INSERT OR IGNORE INTO processed_messages VALUES (?, ?, ?, 'done', ?)",
-                (chat_id, message_id, actor.user_id, now),
-            )
-            if cursor.rowcount == 0:
-                return False
-            async with db.execute(
-                "SELECT value FROM app_settings WHERE key = 'session_timeout_seconds'"
-            ) as cursor:
-                old_value = (await cursor.fetchone())[0]
-            await db.execute(
-                "UPDATE app_settings SET value = ? WHERE key = 'session_timeout_seconds'",
-                (str(seconds),),
-            )
-            await db.execute(
-                """INSERT INTO audit_log
-                (user_id, role, chat_id, message_id, action, object_id, old_value, new_value, created_at)
-                VALUES (?, ?, ?, ?, 'set_timeout', 'session_timeout_seconds', ?, ?, ?)""",
-                (
-                    actor.user_id,
-                    actor.role.value,
-                    chat_id,
-                    message_id,
-                    old_value,
-                    str(seconds),
-                    now,
-                ),
-            )
-            await db.commit()
-        return True
 
     @staticmethod
     def _new_id(chat_id: int, user_id: int) -> str:

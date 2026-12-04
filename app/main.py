@@ -26,14 +26,15 @@ def _create_langfuse(settings: Settings):
         from langfuse.langchain import CallbackHandler
 
         public_key = settings.langfuse_public_key.get_secret_value()
+        assert settings.langfuse_secret_key is not None
         client = Langfuse(
             public_key=public_key,
             secret_key=settings.langfuse_secret_key.get_secret_value(),
             base_url=settings.langfuse_base_url,
         )
         return client, [CallbackHandler(public_key=public_key)]
-    except Exception:  # noqa: BLE001 - optional tracing must not stop the bot
-        logger.warning("Langfuse is unavailable; continuing without external tracing")
+    except Exception as error:  # noqa: BLE001 - optional tracing must not stop the bot
+        logger.warning("Langfuse is unavailable (%s); continuing without tracing", type(error).__name__)
         return None, []
 
 
@@ -42,7 +43,7 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
-    settings = Settings()
+    settings = Settings()  # pyright: ignore[reportCallIssue]
     access = AccessPolicy(settings.driver_telegram_username, settings.admin_telegram_username)
     database = Database(settings.db_path)
     conversations = ConversationRepository(database, settings.session_timeout_seconds)

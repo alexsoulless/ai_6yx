@@ -40,6 +40,18 @@ class Database:
                         created_at TEXT NOT NULL,
                         PRIMARY KEY (chat_id, message_id)
                     );
+                    CREATE TABLE IF NOT EXISTS unanswered_messages (
+                        chat_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL,
+                        conversation_id TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        message_time TEXT NOT NULL,
+                        checkpoint_id TEXT,
+                        failure_code TEXT NOT NULL DEFAULT 'INTERRUPTED',
+                        PRIMARY KEY (chat_id, message_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_unanswered_conversation
+                        ON unanswered_messages (conversation_id);
                     CREATE TABLE IF NOT EXISTS pending_replies (
                         chat_id INTEGER NOT NULL,
                         message_id INTEGER NOT NULL,
