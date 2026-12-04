@@ -1,0 +1,766 @@
+import asyncio
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import AsyncExitStack, closing
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, patch
+
+from aiogram import Bot
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import GetChat, SendMessage
+from aiogram.types import Chat, ForceReply, Message, MessageEntity, User
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from pydantic import Field, ValidationError
+
+from app.access import AccessPolicy, Actor, Role
+from app.bot.formatters import format_llm_reply
+from app.bot.handlers import (
+    CHANGE_TIMEOUT_BUTTON,
+    PROCESSING_MESSAGE,
+    RESET_BUTTON,
+    SHOW_TIMEOUT_BUTTON,
+    AccessMiddleware,
+    llm_message,
+    router,
+)
+from app.bot.replies import ReplyDelivery
+from app.config import Settings
+from app.llm.agents import create_freight_agent
+from app.llm.llm import AgentService
+from app.llm.tools import create_freight_tools
+from app.models import LLMReply, TripFields
+from app.repositories import ConversationRepository, Database, TripRepository
+
+
+class ScriptedModel(BaseChatModel):
+    replies: list[Any] = Field(default_factory=list)
+    seen: list[list[BaseMessage]] = Field(default_factory=list)
+    delay: float = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted-test-model"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, **kwargs):
+        raise NotImplementedError
+
+    async def _agenerate(self, messages, **kwargs):
+        self.seen.append(list(messages))
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return ChatResult(generations=[ChatGeneration(message=reply)])
+
+
+def tool_call(name: str, args: dict, call_id: str = "call-1") -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+class FreightTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.stack = AsyncExitStack()
+        self.temp = self.stack.enter_context(tempfile.TemporaryDirectory())
+        self.path = Path(self.temp) / "freight.sqlite"
+        self.db = Database(self.path)
+        self.conversations = ConversationRepository(self.db, 1800)
+        await self.conversations.initialize()
+        self.trips = TripRepository(self.db, "test_driver")
+        self.access = AccessPolicy("test_driver", "test_admin")
+        self.now = datetime(2026, 11, 11, 10, tzinfo=UTC)
+        self.model = ScriptedModel()
+        self.tools = create_freight_tools(self.trips, self.access)
+        self.saver = await self.stack.enter_async_context(
+            AsyncSqliteSaver.from_conn_string(str(self.path)),
+        )
+        self.service = self.make_service()
+
+    async def asyncTearDown(self):
+        await self.stack.aclose()
+
+    def make_service(self, *, max_model_calls=6, max_tool_calls=12, timeout=5):
+        agent = create_freight_agent(
+            self.model,
+            self.saver,
+            self.tools,
+            max_model_calls=max_model_calls,
+            max_tool_calls=max_tool_calls,
+        )
+        return AgentService(
+            agent=agent,
+            conversations=self.conversations,
+            access=self.access,
+            now=lambda: self.now,
+            timeout=timeout,
+            max_model_calls=max_model_calls,
+        )
+
+    async def say(self, text="Сообщение", *, user=101, username="auto", chat=None, message=1):
+        return await self.service.answer(
+            telegram_chat_id=chat if chat is not None else user,
+            telegram_user_id=user,
+            telegram_username={101: "test_driver", 202: "test_admin"}.get(user, "stranger")
+            if username == "auto"
+            else username,
+            telegram_message_id=message,
+            text=text,
+            message_time=self.now,
+        )
+
+    async def test_history_and_exact_timeout_boundary(self):
+        self.model.replies = [
+            AIMessage(content="Какой рейс?"),
+            AIMessage(content="Цена?"),
+            AIMessage(content="Уточните запрос."),
+        ]
+        await self.say("Выбери рейс в Казань")
+        self.now += timedelta(seconds=1799)
+        await self.say("Этот", message=2)
+        self.assertEqual([m.type for m in self.model.seen[1]], ["system", "human", "ai", "human"])
+        self.now += timedelta(seconds=1800)
+        await self.say("Да", message=3)
+        self.assertEqual([m.type for m in self.model.seen[2]], ["system", "human"])
+        self.assertIn("Да", self.model.seen[2][-1].text)
+
+    async def test_restart_preserves_live_history_but_expires_old_history(self):
+        self.model.replies = [
+            AIMessage(content="Первый"),
+            AIMessage(content="Второй"),
+            AIMessage(content="Третий"),
+        ]
+        await self.say("Первый запрос")
+        await self.saver.conn.close()
+        self.saver = await self.stack.enter_async_context(AsyncSqliteSaver.from_conn_string(str(self.path)))
+        self.conversations = ConversationRepository(Database(self.path), 9999)
+        self.service = self.make_service()
+        self.now += timedelta(seconds=60)
+        await self.say("Продолжим", message=2)
+        self.assertEqual(len(self.model.seen[-1]), 4)
+        self.now += timedelta(seconds=1800)
+        self.service = self.make_service()
+        await self.say("Снова", message=3)
+        self.assertEqual(len(self.model.seen[-1]), 2)
+        self.assertEqual(await self.conversations.get_timeout(), 1800)
+
+    async def test_context_is_isolated_by_user_and_chat(self):
+        self.model.replies = [AIMessage(content="Ответ") for _ in range(3)]
+        await self.say("Секрет водителя")
+        await self.say("Администратор", user=202)
+        await self.say("Другой чат", chat=303)
+        self.assertEqual([len(messages) for messages in self.model.seen], [2, 2, 2])
+        self.assertIn("роль=admin", self.model.seen[1][0].text)
+        self.assertIn("13:00:00+03:00", self.model.seen[0][0].text)
+
+    async def test_unknown_user_never_reaches_llm_or_database(self):
+        with self.assertRaises(PermissionError):
+            await self.say(user=999)
+        self.assertEqual(self.model.seen, [])
+        async with (
+            self.db.connect() as db,
+            db.execute("SELECT COUNT(*) FROM processed_messages") as cursor,
+        ):
+            self.assertEqual((await cursor.fetchone())[0], 0)
+
+    async def test_access_uses_current_username_instead_of_cached_numeric_id(self):
+        self.model.replies = [AIMessage(content="Ответ")]
+        await self.say("Разрешённое имя", user=303, username="@TEST_DRIVER")
+        self.assertIn("роль=driver", self.model.seen[-1][0].text)
+        calls = len(self.model.seen)
+        for username in (None, "stranger", "test_driver_extra"):
+            with self.assertRaises(PermissionError):
+                await self.say(user=101, username=username, message=2)
+        self.assertEqual(len(self.model.seen), calls)
+
+    async def test_admin_can_create_trip_before_driver_first_message(self):
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            AIMessage(content="Рейс создан"),
+        ]
+        await self.say("Создай рейс водителю", user=202)
+        driver = self.access.require(404, "test_driver")
+        found = await self.trips.find(actor=driver)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["driver_username"], "test_driver")
+        self.assertIsNone(found[0]["driver_user_id"])
+        updated = await self.trips.save(
+            actor=driver,
+            chat_id=404,
+            message_id=1,
+            trip_id=found[0]["trip_id"],
+            fields=TripFields(price="45000"),
+        )
+        self.assertEqual(updated.driver_user_id, 404)
+
+    async def test_legacy_id_database_migration_preserves_trip_and_idempotency(self):
+        path = Path(self.temp) / "legacy.sqlite"
+        legacy = TripFields(destination="Казань", price="45000").model_dump(mode="json")
+        legacy.update(
+            trip_id="TR-OLD",
+            driver_user_id=101,
+            created_at=self.now.isoformat(),
+            updated_at=self.now.isoformat(),
+        )
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute(
+                "CREATE TABLE trips (trip_id TEXT PRIMARY KEY, driver_user_id INTEGER NOT NULL, data TEXT NOT NULL)"
+            )
+            db.execute("INSERT INTO trips VALUES (?, ?, ?)", ("TR-OLD", 101, json.dumps(legacy)))
+            db.execute("CREATE TABLE operations (operation_key TEXT PRIMARY KEY, result TEXT NOT NULL)")
+            db.execute("INSERT INTO operations VALUES (?, ?)", ("old-operation", json.dumps(legacy)))
+        database = Database(path)
+        trips = TripRepository(database, "@TEST_DRIVER")
+        found = await trips.find(actor=self.access.require(101, "test_driver"))
+        self.assertEqual(found[0]["trip_id"], "TR-OLD")
+        self.assertEqual(found[0]["driver_user_id"], 101)
+        self.assertEqual(found[0]["driver_username"], "test_driver")
+        self.assertEqual(found[0]["price"], "45000.00")
+        async with database.connect() as db, db.execute("SELECT result FROM operations") as cursor:
+            self.assertEqual(json.loads((await cursor.fetchone())[0])["driver_username"], "test_driver")
+        # Initializing under another configuration must not reassign migrated trips.
+        changed = TripRepository(Database(path), "another_driver")
+        self.assertEqual(await changed.find(actor=Actor(303, Role.DRIVER, "another_driver")), [])
+        self.assertEqual(len(await changed.find(actor=self.access.require(202, "test_admin"))), 1)
+
+    async def test_interrupted_delivery_starts_fresh_context_without_replaying(self):
+        old = await self.conversations.begin_message(101, 101, 1, self.now)
+        restarted = ConversationRepository(Database(self.path))
+        self.assertIsNone(await restarted.begin_message(101, 101, 1, self.now))
+        current = await restarted.begin_message(101, 101, 2, self.now + timedelta(seconds=1))
+        self.assertTrue(current.is_new)
+        self.assertNotEqual(current.conversation_id, old.conversation_id)
+
+    async def send_session_control(self, text, *, user=101, message=1, prompt=None):
+        bot = Bot(token="123456789:test-token")
+        self.addAsyncCleanup(bot.session.close)
+        chat = Chat(id=user, type=ChatType.PRIVATE)
+        event = Message(
+            message_id=message,
+            date=self.now,
+            chat=chat,
+            from_user=User(
+                id=user, username={101: "test_driver", 202: "test_admin"}[user],
+                is_bot=False, first_name="User",
+            ),
+            text=text,
+            entities=[MessageEntity(type="bot_command", offset=0, length=len(text))] if text.startswith("/") else None,
+            reply_to_message=Message(
+                message_id=1000,
+                date=self.now,
+                chat=chat,
+                from_user=User(id=bot.id, is_bot=True, first_name="Bot"),
+                text=prompt,
+            ) if prompt else None,
+        ).as_(bot)
+        with (
+            patch.object(bot.session, "make_request", new=AsyncMock(return_value=event)) as send,
+            patch.object(self.service, "answer", new=AsyncMock()) as llm_answer,
+        ):
+            await router.propagate_event(
+                "message", event, bot=bot, llm_service=self.service,
+                conversations=self.conversations, access_policy=self.access,
+            )
+        llm_answer.assert_not_awaited()
+        return [call.args[1] for call in send.await_args_list]
+
+    async def test_driver_can_view_timeout_but_cannot_change_it(self):
+        menu, = await self.send_session_control("/start")
+        self.assertEqual(
+            [[button.text for button in row] for row in menu.reply_markup.keyboard],
+            [[SHOW_TIMEOUT_BUTTON, RESET_BUTTON]],
+        )
+        shown, = await self.send_session_control(SHOW_TIMEOUT_BUTTON, message=2)
+        self.assertIn("1800", shown.text)
+        denied, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, message=3)
+        self.assertIn("администратору", denied.text)
+        prompt, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, user=202)
+        denied, = await self.send_session_control("60", message=4, prompt=prompt.text)
+        self.assertIn("администратору", denied.text)
+        self.assertEqual(await self.conversations.get_timeout(), 1800)
+
+    async def test_admin_timeout_button_validates_and_persists_for_every_user(self):
+        self.model.replies = [
+            AIMessage(content="Старый диалог"),
+            AIMessage(content="Новая сессия"),
+        ]
+        await self.say()
+        menu, = await self.send_session_control("/start", user=202)
+        self.assertEqual(menu.reply_markup.keyboard[-1][0].text, CHANGE_TIMEOUT_BUTTON)
+        prompt, = await self.send_session_control(CHANGE_TIMEOUT_BUTTON, user=202, message=2)
+        self.assertIsInstance(prompt.reply_markup, ForceReply)
+        retry, = await self.send_session_control("0", user=202, message=3, prompt=prompt.text)
+        self.assertIsInstance(retry.reply_markup, ForceReply)
+        self.assertEqual(await self.conversations.get_timeout(), 1800)
+        confirmation, = await self.send_session_control("60", user=202, message=4, prompt=retry.text)
+        self.assertIn("60", confirmation.text)
+        self.assertEqual(await self.send_session_control("60", user=202, message=4, prompt=retry.text), [])
+        self.assertEqual(await ConversationRepository(Database(self.path)).get_timeout(), 60)
+        self.now += timedelta(seconds=60)
+        await self.say("Да", message=2)
+        self.assertEqual(len(self.model.seen[-1]), 2)
+        async with self.db.connect() as db, db.execute("SELECT action FROM audit_log") as cursor:
+            self.assertEqual([row[0] for row in await cursor.fetchall()], ["set_timeout"])
+
+    async def test_agent_has_no_session_tools(self):
+        self.assertEqual({tool.name for tool in self.tools}, {"create_trip", "update_trip", "find_trips"})
+
+    async def test_bot_completion_does_not_refresh_activity(self):
+        async def tick(*args, **kwargs):
+            self.now += timedelta(seconds=1800)
+            return AIMessage(content="Долгий ответ")
+
+        self.model.replies = [AIMessage(content="Новый ответ")]
+        with patch.object(ScriptedModel, "ainvoke", new=AsyncMock(side_effect=tick)):
+            await self.say()
+        await self.say(message=2)
+        self.assertEqual(len(self.model.seen[-1]), 2)
+
+    async def test_duplicate_delivery_is_ignored_across_restart(self):
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            AIMessage(content="Записал"),
+        ]
+        await self.say()
+        self.service = self.make_service()
+        self.assertIsNone(await self.say())
+        self.assertEqual(len(self.model.seen), 2)
+        self.assertEqual(len(await self.trips.find(actor=self.access.require(101, "test_driver"))), 1)
+
+    async def test_telegram_status_send_failure_does_not_drop_trip_request(self):
+        bot = Bot(token="123456789:test-token")
+        self.addAsyncCleanup(bot.session.close)
+        message = Message(
+            message_id=1,
+            date=self.now,
+            chat=Chat(id=101, type=ChatType.PRIVATE),
+            from_user=User(id=101, username="test_driver", is_bot=False, first_name="User"),
+            text="Рейс в Казань",
+        ).as_(bot)
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            AIMessage(content="Рейс записан"),
+        ]
+        sent = []
+
+        async def make_request(bot, method, timeout=None):
+            if isinstance(method, SendMessage):
+                if method.text == PROCESSING_MESSAGE:
+                    raise TelegramNetworkError(method=method, message="Request timeout")
+                sent.append(method.text)
+                return message.model_copy(update={"text": method.text})
+            return True
+
+        with (
+            patch.object(bot.session, "make_request", side_effect=make_request),
+            self.assertLogs("app.bot.handlers", level="WARNING"),
+        ):
+            await llm_message(message, self.service, self.now, ReplyDelivery(bot, self.conversations, self.access))
+
+        trips = await self.trips.find(actor=self.access.require(101, "test_driver"))
+        self.assertEqual([trip["destination"] for trip in trips], ["Казань"])
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Рейс записан", sent[0])
+
+    async def assert_telegram_reply_recovery(self, *, recover_on_restart: bool):
+        bot = Bot(token="123456789:test-token")
+        self.addAsyncCleanup(bot.session.close)
+        message = Message(
+            message_id=1,
+            date=self.now,
+            chat=Chat(id=101, type=ChatType.PRIVATE, username="test_driver"),
+            from_user=User(id=101, username="test_driver", is_bot=False, first_name="User"),
+            text="Рейс в Казань",
+            is_topic_message=True,
+            message_thread_id=7,
+        ).as_(bot)
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            AIMessage(content="Рейс записан\n" + "🚚 Казань\n" * 600),
+        ]
+        attempts = []
+        sent = []
+
+        async def make_request(bot, method, timeout=None):
+            if isinstance(method, GetChat):
+                return message.chat
+            if isinstance(method, SendMessage):
+                if method.text != PROCESSING_MESSAGE:
+                    attempts.append(method.text)
+                    if len(attempts) == 2:
+                        raise TelegramNetworkError(method=method, message="Request timeout")
+                    self.assertEqual(method.message_thread_id, 7)
+                    self.assertEqual(method.reply_parameters.message_id, message.message_id)
+                    sent.append(method.text)
+                return message.model_copy(update={"text": method.text})
+            return True
+
+        delivery = ReplyDelivery(bot, self.conversations, self.access)
+        with patch.object(bot.session, "make_request", side_effect=make_request):
+            with self.assertLogs("app.bot.replies", level="WARNING"):
+                await llm_message(message, self.service, self.now, delivery)
+            if recover_on_restart:
+                self.conversations = ConversationRepository(Database(self.path))
+                await self.conversations.initialize()
+                self.service = self.make_service()
+                delivery = ReplyDelivery(bot, self.conversations, self.access)
+
+            pending = await self.conversations.get_due_reply(101, message.message_id)
+            self.assertEqual(pending.next_chunk, 1)
+            expected = [chunk.text for chunk in format_llm_reply(pending.reply)]
+            self.assertEqual(sent, expected[:1])
+            if recover_on_restart:
+                await delivery.retry_pending()
+            else:
+                await llm_message(message, self.service, self.now, delivery)
+            await llm_message(message, self.service, self.now, delivery)
+
+        self.assertEqual(sent, expected)
+        self.assertEqual(attempts, [expected[0], expected[1], *expected[1:]])
+        self.assertIsNone(await self.conversations.get_due_reply(101, message.message_id))
+        trips = await self.trips.find(actor=self.access.require(101, "test_driver"))
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(len(self.model.seen), 2)
+
+    async def test_telegram_redelivery_resumes_the_reply_without_reprocessing_the_trip(self):
+        await self.assert_telegram_reply_recovery(recover_on_restart=False)
+
+    async def test_telegram_retries_unsent_reply_chunks_after_restart_without_redelivery(self):
+        await self.assert_telegram_reply_recovery(recover_on_restart=True)
+
+    async def test_repeated_mutation_tool_call_is_transactionally_deduplicated(self):
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"price": "45000.00"}}),
+            tool_call("create_trip", {"fields": {"price": "45000.00"}}, "call-2"),
+            AIMessage(content="Создан"),
+        ]
+        await self.say()
+        found = await self.trips.find(actor=self.access.require(101, "test_driver"))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["price"], "45000.00")
+
+    async def test_reset_button_clears_history_and_keeps_trips(self):
+        await self.trips.save(
+            actor=self.access.require(101, "test_driver"),
+            chat_id=101,
+            message_id=99,
+            fields=TripFields(destination="Казань"),
+        )
+        self.model.replies = [AIMessage(content="Старый диалог"), AIMessage(content="Новый диалог")]
+        await self.say("Старый запрос")
+        reply, = await self.send_session_control(RESET_BUTTON, message=2)
+        self.assertIn("очищен", reply.text)
+        await self.say(message=3)
+        self.assertEqual(len(self.model.seen[-1]), 2)
+        self.assertEqual(len(await self.trips.find(actor=self.access.require(101, "test_driver"))), 1)
+        self.assertEqual(await self.send_session_control(RESET_BUTTON, message=2), [])
+        reply, = await self.send_session_control("/reset", message=4)
+        self.assertIn("очищен", reply.text)
+
+    async def test_failed_llm_does_not_lose_committed_trip_or_resume_pending_tools(self):
+        self.model.replies = [
+            tool_call("create_trip", {"fields": {"destination": "Казань"}}),
+            RuntimeError("LLM unavailable"),
+            AIMessage(content="Свежий диалог"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            await self.say()
+        self.assertIsNone(await self.say())
+        await self.say(message=2)
+        self.assertEqual(len(self.model.seen[-1]), 2)
+        self.assertEqual(len(await self.trips.find(actor=self.access.require(101, "test_driver"))), 1)
+
+    async def test_model_and_tool_limits_and_deadline(self):
+        self.service = self.make_service(max_model_calls=1)
+        self.model.replies = [tool_call("find_trips", {})]
+        with self.assertRaisesRegex(RuntimeError, "лимит обращений"):
+            await self.say()
+        self.service = self.make_service(max_tool_calls=1)
+        calls = tool_call("find_trips", {})
+        calls.tool_calls.append({"name": "find_trips", "args": {}, "id": "call-2"})
+        self.model.replies = [calls]
+        with self.assertRaisesRegex(RuntimeError, "лимит действий"):
+            await self.say(message=2)
+        self.service = self.make_service(timeout=0.05)
+        self.model.delay = 0.2
+        self.model.replies = [AIMessage(content="Поздно")]
+        with self.assertRaises(TimeoutError):
+            await self.say(message=3)
+
+    async def test_followup_updates_only_supplied_fields_and_searches_unicode(self):
+        trip = await self.trips.save(
+            actor=self.access.require(101, "test_driver"),
+            chat_id=101,
+            message_id=1,
+            fields=TripFields(
+                origin="Киров",
+                destination="Казань",
+                price="45000.00",
+                planned_loading_date=date(2026, 11, 12),
+            ),
+        )
+        self.model.replies = [
+            tool_call("update_trip", {"trip_id": trip.trip_id, "fields": {"price": "48000"}}),
+            AIMessage(content="Исправил"),
+        ]
+        await self.say("Цена 48 тысяч", message=2)
+        found = await self.trips.find(
+            actor=self.access.require(101, "test_driver"),
+            query="КАЗАНЬ",
+            date_from=date(2026, 11, 12),
+            date_to=date(2026, 11, 12),
+        )
+        self.assertEqual(found[0]["price"], "48000.00")
+        self.assertEqual(found[0]["origin"], "Киров")
+
+    async def test_trip_search_continues_with_the_same_filters_after_a_new_trip(self):
+        actor = self.access.require(101, "test_driver")
+        search = next(tool for tool in self.tools if tool.name == "find_trips")
+        config = {"configurable": {
+            "telegram_user_id": actor.user_id,
+            "telegram_username": actor.username,
+            "telegram_chat_id": 101,
+            "telegram_message_id": 100,
+        }}
+        loading_date = self.now.date()
+        filters = {"query": "КАЗАНЬ", "date_from": loading_date.isoformat(), "date_to": loading_date.isoformat()}
+        fields = TripFields(destination="Казань", planned_loading_date=loading_date)
+
+        with patch("app.repositories.trips.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now
+            matches = [
+                await self.trips.save(actor=actor, chat_id=101, message_id=message_id, fields=fields)
+                for message_id in range(1, 22)
+            ]
+            clock.now.return_value = self.now - timedelta(seconds=1)
+            await self.trips.save(
+                actor=actor, chat_id=101, message_id=22,
+                fields=fields.model_copy(update={"planned_loading_date": loading_date - timedelta(days=1)}),
+            )
+            first = await search.ainvoke(filters, config=config)
+
+            clock.now.return_value = self.now + timedelta(seconds=1)
+            await self.trips.save(actor=actor, chat_id=101, message_id=23, fields=fields)
+            second = await search.ainvoke({**filters, "cursor": first["next_cursor"]}, config=config)
+
+        self.assertEqual(len(first["trips"]), 20)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["next_cursor"], first["trips"][-1]["trip_id"])
+        self.assertEqual(len(second["trips"]), 1)
+        self.assertFalse(second["has_more"])
+        self.assertIsNone(second["next_cursor"])
+        found_ids = [trip["trip_id"] for trip in first["trips"] + second["trips"]]
+        self.assertEqual(found_ids, sorted((trip.trip_id for trip in matches), reverse=True))
+
+    async def test_agent_can_read_multiple_search_pages_before_replying(self):
+        actor = self.access.require(101, "test_driver")
+        loading_date = self.now.date()
+        fields = TripFields(destination="Казань", planned_loading_date=loading_date)
+        trips = [
+            await self.trips.save(actor=actor, chat_id=101, message_id=number, fields=fields)
+            for number in range(1, 22)
+        ]
+        ordered = sorted(trips, key=lambda trip: (trip.created_at, trip.trip_id), reverse=True)
+        filters = {"query": "Казань", "date_from": loading_date.isoformat(), "date_to": loading_date.isoformat()}
+        self.model.replies = [
+            tool_call("find_trips", filters, call_id="search-first"),
+            tool_call("find_trips", {**filters, "cursor": ordered[19].trip_id}, call_id="search-rest"),
+            AIMessage(content="Найден 21 рейс в Казань."),
+        ]
+
+        reply = await self.say("Сколько всего рейсов в Казань за этот день?")
+        pages = [json.loads(message.text) for message in self.model.seen[-1] if message.type == "tool"]
+        self.assertEqual([[trip["trip_id"] for trip in page["trips"]] for page in pages], [
+            [trip.trip_id for trip in ordered[:20]], [ordered[-1].trip_id],
+        ])
+        self.assertEqual(reply.text, "Найден 21 рейс в Казань.")
+
+        self.model.replies = [
+            tool_call("find_trips", filters, call_id="search-latest"),
+            AIMessage(content=f"Последний рейс — {ordered[0].trip_id}."),
+        ]
+        reply = await self.say("Покажи только последний рейс", message=2)
+        self.assertEqual(len(self.model.seen), 5)
+        self.assertEqual(reply.text, f"Последний рейс — {ordered[0].trip_id}.")
+
+    async def test_trip_tools_reject_blank_ids_and_empty_drafts(self):
+        invalid_calls = [
+            ("update_trip", {"trip_id": "", "fields": {"price": "120.00"}}),
+            ("update_trip", {"trip_id": "  ", "fields": {"price": "120.00"}}),
+            ("create_trip", {"fields": {}}),
+            ("create_trip", {"fields": {"origin": None}}),
+            ("create_trip", {"fields": {"comment": "  "}}),
+            ("create_trip", {"fields": {"currency": "USD", "status": "draft"}}),
+        ]
+        self.model.replies = [
+            AIMessage(content="", tool_calls=[
+                {"name": name, "args": args, "id": f"invalid-{index}"}
+                for index, (name, args) in enumerate(invalid_calls)
+            ]),
+            AIMessage(content="Уточните данные рейса"),
+        ]
+        await self.say()
+
+        results = [json.loads(message.text) for message in self.model.seen[-1] if message.type == "tool"]
+        self.assertEqual(len(results), len(invalid_calls))
+        self.assertTrue(all(result["success"] is False for result in results))
+        actor = self.access.require(101, "test_driver")
+        self.assertEqual(await self.trips.find(actor=actor), [])
+
+        trip = await self.trips.save(actor=actor, chat_id=101, message_id=2, fields=TripFields(price="0"))
+        self.assertEqual(trip.model_dump(mode="json")["price"], "0.00")
+
+    async def test_record_access_and_validation_are_enforced_in_code(self):
+        trip = await self.trips.save(
+            actor=self.access.require(101, "test_driver"),
+            chat_id=101,
+            message_id=1,
+            fields=TripFields(destination="Казань"),
+        )
+        outsider = Actor(303, Role.DRIVER, "other_driver")
+        self.assertEqual(await self.trips.find(actor=outsider), [])
+        with self.assertRaises(PermissionError):
+            await self.trips.save(
+                actor=outsider, chat_id=303, message_id=1, trip_id=trip.trip_id, fields=TripFields(price="1")
+            )
+        with self.assertRaises(ValidationError):
+            await self.trips.save(
+                actor=self.access.require(101, "test_driver"),
+                chat_id=101,
+                message_id=2,
+                trip_id=trip.trip_id,
+                fields=TripFields(status="completed"),
+            )
+        self.assertEqual(
+            (await self.trips.find(actor=self.access.require(101, "test_driver")))[0]["status"], "draft"
+        )
+        with self.assertRaises(ValidationError):
+            TripFields(price="0.001")
+
+    async def test_same_user_messages_are_processed_in_sequence(self):
+        self.model.delay = 0.02
+        self.model.replies = [AIMessage(content="Первый ответ"), AIMessage(content="Второй ответ")]
+        await asyncio.gather(self.say("Первый", message=1), self.say("Второй", message=2))
+        self.assertEqual([m.text for m in self.model.seen[-1][1:]], ["Первый", "Первый ответ", "Второй"])
+
+
+class BoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def test_username_normalization_and_duplicate_rejection(self):
+        access = AccessPolicy(" @Test_Driver ", "TEST_ADMIN")
+        self.assertEqual(access.require(101, "test_driver").role, Role.DRIVER)
+        self.assertEqual(access.require(303, "@TEST_ADMIN").role, Role.ADMIN)
+        with self.assertRaises(ValueError):
+            AccessPolicy("test_driver", "@TEST_DRIVER")
+
+    async def test_telegram_rejects_missing_username_and_display_name_or_text_spoofing(self):
+        handler = AsyncMock()
+        middleware = AccessMiddleware()
+        for username in (None, "stranger", "test_driver_extra"):
+            event = Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                chat=Chat(id=101, type=ChatType.PRIVATE),
+                from_user=User(id=101, username=username, is_bot=False, first_name="test_admin"),
+                text="@test_admin",
+            )
+            await middleware(handler, event, {"access_policy": AccessPolicy("test_driver", "test_admin")})
+        handler.assert_not_awaited()
+
+    async def test_telegram_preserves_arrival_order_before_sending_processing_messages(self):
+        middleware = AccessMiddleware()
+        seen = []
+
+        async def handler(event, data):
+            if event.message_id == 1:
+                await asyncio.sleep(0.02)
+            seen.append(event.message_id)
+            self.assertIsInstance(data["received_at"], datetime)
+
+        def event(message_id):
+            return Message(
+                message_id=message_id,
+                date=datetime.now(UTC),
+                chat=Chat(id=101, type=ChatType.PRIVATE),
+                from_user=User(id=101, username="test_driver", is_bot=False, first_name="User"),
+                text="Сообщение",
+            )
+
+        await asyncio.gather(
+            middleware(handler, event(1), {"access_policy": AccessPolicy("test_driver", "test_admin")}),
+            middleware(handler, event(2), {"access_policy": AccessPolicy("test_driver", "test_admin")}),
+        )
+        self.assertEqual(seen, [1, 2])
+
+    async def test_telegram_middleware_blocks_strangers_and_groups(self):
+        handler = AsyncMock()
+        middleware = AccessMiddleware()
+        data = {"access_policy": AccessPolicy("test_driver", "test_admin")}
+        for user_id, chat_type in [(999, ChatType.PRIVATE), (101, ChatType.GROUP)]:
+            event = Message(
+                message_id=1,
+                date=datetime.now(UTC),
+                chat=Chat(id=101, type=chat_type),
+                from_user=User(
+                    id=user_id,
+                    username="test_driver" if user_id == 101 else "stranger",
+                    is_bot=False,
+                    first_name="User",
+                ),
+                text="Привет",
+            )
+            await middleware(handler, event, data)
+        handler.assert_not_awaited()
+        event = event.model_copy(update={"chat": Chat(id=101, type=ChatType.PRIVATE)})
+        await middleware(handler, event, data)
+        handler.assert_awaited_once()
+
+    def test_settings_require_two_distinct_usernames_and_honor_environment(self):
+        with patch.dict("os.environ", {}, clear=True):
+            values = {
+                "telegram_bot_token": "token",
+                "gemini_api_key": "key",
+                "driver_telegram_username": "@TEST_DRIVER",
+                "admin_telegram_username": "test_admin",
+            }
+            self.assertEqual(Settings(_env_file=None, **values).session_timeout_seconds, 1800)
+            self.assertEqual(Settings(_env_file=None, **values).driver_telegram_username, "test_driver")
+            with self.assertRaises(ValidationError):
+                Settings(
+                    _env_file=None,
+                    **{
+                        **values,
+                        "admin_telegram_username": " @test_driver ",
+                    },
+                )
+            with self.assertRaises(ValidationError):
+                Settings(_env_file=None, **{**values, "session_timeout_seconds": 0})
+            for username in ("", "@", "https://t.me/test_driver", "two names", "Иван"):
+                with self.assertRaises(ValidationError):
+                    Settings(_env_file=None, **{**values, "driver_telegram_username": username})
+            with patch.dict("os.environ", {"GEMINI_MODEL": "custom-model"}):
+                self.assertEqual(Settings(_env_file=None, **values).gemini_model, "custom-model")
+
+    def test_telegram_split_respects_utf16_limit_with_emoji_and_markdown(self):
+        reply = LLMReply(
+            text="**Рейсы**\n" + "🚚 Казань\n" * 1000,
+            processing_time_ms=1500,
+            total_tokens=100,
+            last_tokens=20,
+        )
+        chunks = format_llm_reply(reply)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk.text.encode("utf-16-le")) // 2 <= 4096 for chunk in chunks))
+
+
+if __name__ == "__main__":
+    unittest.main()

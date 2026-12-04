@@ -1,0 +1,82 @@
+import json
+from typing import Literal
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+
+from app.llm.prompts import AGENT_PROMPT
+
+
+class AgentState(MessagesState):
+    model_calls: int
+    tool_calls: int
+
+
+def create_freight_agent(
+    model: BaseChatModel,
+    checkpointer: BaseCheckpointSaver,
+    tools: list[BaseTool],
+    *,
+    max_model_calls: int = 6,
+    max_tool_calls: int = 12,
+) -> CompiledStateGraph:
+    bound_model = model.bind_tools(tools)
+    by_name = {tool.name: tool for tool in tools}
+
+    async def call_model(state: AgentState, config: RunnableConfig) -> dict:
+        if state["model_calls"] >= max_model_calls:
+            raise RuntimeError("Превышен лимит обращений к модели.")
+        context = config["configurable"]
+        prompt = AGENT_PROMPT + (
+            f"\n\nСерверный контекст текущей реплики: роль={context['role']}; "
+            f"время сообщения={context['message_time']}; часовой пояс={context['timezone']}. "
+            f"После текущего вызова останется вызовов модели: {max_model_calls - state['model_calls'] - 1}. "
+            f"Доступно вызовов инструментов: {max_tool_calls - state['tool_calls']}. "
+            "Для ответа после инструмента нужен ещё один вызов модели."
+        )
+        reply = await bound_model.ainvoke(
+            [SystemMessage(content=prompt), *state["messages"]],
+            config=config,
+        )
+        if not isinstance(reply, AIMessage) or (not reply.text and not reply.tool_calls):
+            raise RuntimeError("Модель не вернула текстовый ответ или действие.")
+        return {"messages": [reply], "model_calls": state["model_calls"] + 1}
+
+    async def execute_tools(state: AgentState, config: RunnableConfig) -> dict:
+        calls = state["messages"][-1].tool_calls
+        if state["tool_calls"] + len(calls) > max_tool_calls:
+            raise RuntimeError("Превышен лимит действий на сообщение.")
+        messages = []
+        # Sequential tools preserve the order of changes within one user message.
+        for call in calls:
+            try:
+                if call["name"] not in by_name:
+                    result = {"success": False, "message": "Неизвестный инструмент."}
+                else:
+                    result = await by_name[call["name"]].ainvoke(call["args"], config=config)
+            except (ValueError, PermissionError) as error:
+                result = {"success": False, "message": str(error)}
+            messages.append(
+                ToolMessage(
+                    content=json.dumps(result, ensure_ascii=False),
+                    tool_call_id=call["id"],
+                    name=call["name"],
+                )
+            )
+        return {"messages": messages, "tool_calls": state["tool_calls"] + len(calls)}
+
+    def after_model(state: AgentState) -> Literal["tools", "__end__"]:
+        return "tools" if state["messages"][-1].tool_calls else END
+
+    graph = StateGraph(AgentState)
+    graph.add_node("model", call_model)
+    graph.add_node("tools", execute_tools)
+    graph.add_edge(START, "model")
+    graph.add_conditional_edges("model", after_model)
+    graph.add_edge("tools", "model")
+    return graph.compile(checkpointer=checkpointer, name="freight_assistant")

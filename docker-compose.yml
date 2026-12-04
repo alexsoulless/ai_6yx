@@ -1,0 +1,14 @@
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_PATH: /app/data/freight.sqlite
+    volumes:
+      - bot_data:/app/data
+    stop_grace_period: 30s
+
+volumes:
+  bot_data:

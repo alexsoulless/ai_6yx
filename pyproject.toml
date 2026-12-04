@@ -1,7 +1,28 @@
 [project]
-name = "ai-freinght"
+name = "ai-6yx"
 version = "0.1.0"
-description = "Add your description here"
+description = "Telegram assistant for freight trip accounting"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "aiogram[proxy]>=3.20,<4",
+    "aiosqlite>=0.21,<1",
+    "langchain-core>=1.0,<2",
+    "langchain-google-genai>=4.0,<5",
+    "langgraph>=1.0,<2",
+    "langgraph-checkpoint-sqlite>=3.0,<4",
+    "pydantic>=2.11,<3",
+    "pydantic-settings>=2.10,<3",
+    "telegramify-markdown>=0.5,<2",
+    "tzdata>=2025.2",
+]
+
+[project.optional-dependencies]
+tracing = ["langfuse>=3,<4"]
+
+[dependency-groups]
+dev = ["ruff>=0.11,<1"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
