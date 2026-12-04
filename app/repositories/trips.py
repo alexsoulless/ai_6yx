@@ -159,6 +159,7 @@ class TripRepository:
         *,
         actor: Actor,
         trip_id: str | None = None,
+        document_package_number: int | None = None,
         query: str = "",
         date_from: date | None = None,
         date_to: date | None = None,
@@ -176,6 +177,11 @@ class TripRepository:
         if trip_id:
             conditions.append("trip_id = ?")
             parameters.append(trip_id)
+        if document_package_number is not None:
+            if not 0 < document_package_number < 2**63:
+                raise ValueError("Укажите допустимый положительный номер комплекта документации.")
+            conditions.append("json_extract(data, '$.document_package_number') = ?")
+            parameters.append(document_package_number)
         if query.strip():
             # Unicode casefold is performed by SQLite through this local function.
             conditions.append(

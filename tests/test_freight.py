@@ -598,6 +598,23 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(found[0]["price"], "48000.00")
         self.assertEqual(found[0]["origin"], "Киров")
 
+    async def test_agent_finds_trip_by_exact_document_package_number(self):
+        actor = self.access.require(101, "test_driver")
+        fields = TripFields(destination="Казань")
+        trip = await self.trips.save(actor=actor, chat_id=101, message_id=1, fields=fields)
+        await self.trips.save(actor=actor, chat_id=101, message_id=2, fields=fields)
+        number = trip.document_package_number
+        self.model.replies = [
+            tool_call("find_trips", {"document_package_number": number}),
+            AIMessage(content="Рейс в Казань найден."),
+        ]
+        await self.say(f"Покажи рейс с комплектом документации №{number}", message=3)
+        result = json.loads(next(message.text for message in self.model.seen[-1] if message.type == "tool"))
+        self.assertEqual(result, {
+            "trips": [trip.model_dump(mode="json")], "has_more": False, "next_cursor": None,
+        })
+        self.assertEqual(await self.trips.find(actor=actor, document_package_number=number * 10), [])
+
     async def test_trip_search_continues_with_the_same_filters_after_a_new_trip(self):
         actor = self.access.require(101, "test_driver")
         search = next(tool for tool in self.tools if tool.name == "find_trips")
@@ -707,6 +724,9 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         )
         outsider = Actor(303, Role.DRIVER, "other_driver")
         self.assertEqual(await self.trips.find(actor=outsider), [])
+        self.assertEqual(
+            await self.trips.find(actor=outsider, document_package_number=trip.document_package_number), [],
+        )
         with self.assertRaises(PermissionError):
             await self.trips.save(
                 actor=outsider, chat_id=303, message_id=1, trip_id=trip.trip_id, fields=TripFields(price="1")

@@ -73,9 +73,11 @@ def create_freight_tools(
         date_from: date | None = None,
         date_to: date | None = None,
         cursor: str | None = None,
+        document_package_number: int | None = None,
     ) -> dict[str, Any]:
-        """Найти доступные рейсы по ID, части маршрута/заказчика или периоду загрузки.
+        """Найти доступные рейсы по ID, номеру комплекта документации, маршруту, заказчику или датам.
 
+        document_package_number — точный номер комплекта документации, целое число без знака №.
         Даты YYYY-MM-DD, обе границы включительно. Порядок от новых к старым, до 20 за вызов.
         Если для ответа нужны ещё рейсы и has_more=true, вызови инструмент снова.
         Передай next_cursor в cursor и сохрани исходные фильтры. Покажи пользователю
@@ -86,6 +88,7 @@ def create_freight_tools(
         found = await trips.find(
             actor=actor,
             trip_id=trip_id,
+            document_package_number=document_package_number,
             query=query,
             date_from=date_from,
             date_to=date_to,
