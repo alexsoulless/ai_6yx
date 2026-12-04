@@ -169,7 +169,7 @@ class AgentService:
                     telegram_message_id,
                     pending_reply=PendingReply(actor, reply, message_thread_id),
                     conversation_id=conversation.conversation_id,
-                    checkpoint_thread_id=config["configurable"]["thread_id"],
+                    checkpoint_thread_id=config.get("configurable", {})["thread_id"],
                 )
                 return reply if committed else None
             except asyncio.CancelledError:
@@ -185,20 +185,20 @@ class AgentService:
     ) -> tuple[list[AnyMessage], int]:
         unanswered = conversation.unanswered
         checkpoint_id = unanswered[0].checkpoint_id if unanswered else None
-        configurable = config["configurable"]
+        configurable = config.get("configurable", {})
         messages: list[AnyMessage] = []
         # An empty ID records a previously verified empty history. NULL means no run started yet.
         if checkpoint_id != "":
-            read_config = {"configurable": {"thread_id": conversation.conversation_id}}
+            read_configurable = {"thread_id": conversation.conversation_id}
             if checkpoint_id is not None:
-                read_config["configurable"]["checkpoint_id"] = checkpoint_id
-            previous = await self._agent.aget_state(read_config)
+                read_configurable["checkpoint_id"] = checkpoint_id
+            previous = await self._agent.aget_state(RunnableConfig(configurable=read_configurable))
             messages = list(previous.values.get("messages", []))
             if checkpoint_id is None:
                 await self._conversations.remember_checkpoint(
                     chat_id,
                     unanswered[0].message_id if unanswered else message_id,
-                    previous.config["configurable"].get("checkpoint_id") or "",
+                    previous.config.get("configurable", {}).get("checkpoint_id") or "",
                 )
         previous_tokens = _used_tokens(messages)
         if not unanswered:
