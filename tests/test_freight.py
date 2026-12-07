@@ -829,6 +829,8 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                 "gemini_api_key": "key",
                 "driver_telegram_username": "@TEST_DRIVER",
                 "admin_telegram_username": "test_admin",
+                "langfuse_public_key": "pk-lf-test",
+                "langfuse_secret_key": "sk-lf-test",
             }
             self.assertEqual(Settings(_env_file=None, **values).session_timeout_seconds, 1800)
             self.assertEqual(Settings(_env_file=None, **values).driver_telegram_username, "test_driver")

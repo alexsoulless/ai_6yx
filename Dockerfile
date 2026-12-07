@@ -8,8 +8,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project --extra tracing
+RUN uv sync --frozen --no-dev --no-install-project
 
 COPY app ./app
+COPY litellm.yaml ./
 
 CMD ["uv", "run", "--frozen", "--no-sync", "python", "-m", "app.main"]

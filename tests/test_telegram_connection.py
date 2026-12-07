@@ -21,6 +21,8 @@ def settings(**overrides) -> Settings:
             _env_file=None,
             telegram_bot_token=TOKEN,
             gemini_api_key="test-key",
+            langfuse_public_key="pk-lf-test",
+            langfuse_secret_key="sk-lf-test",
             driver_telegram_username="test_driver",
             admin_telegram_username="test_admin",
             **overrides,

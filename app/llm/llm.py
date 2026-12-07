@@ -10,10 +10,14 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
 from langgraph.graph.state import CompiledStateGraph
+from litellm import get_supported_openai_params
+from litellm.router import Router
+from yaml import safe_load
 
 from app.access import AccessPolicy
+from app.config import Settings
 from app.llm.prompts import PROMPT_VERSION
 from app.models import LLMReply
 from app.repositories import ConversationRepository
@@ -41,21 +45,50 @@ class LLMService(Protocol):
     ) -> LLMReply | None: ...
 
 
-def create_gemini_model(
-    *,
-    api_key: str,
-    model: str,
-    temperature: float,
-    timeout: float = 120,
-) -> BaseChatModel:
-    return ChatGoogleGenerativeAI(
+def create_chat_model(settings: Settings) -> BaseChatModel:
+    if settings.litellm_config is not None:
+        return create_litellm_router_model(settings)
+
+    model = settings.litellm_model or f"gemini/{settings.gemini_model.removeprefix('models/')}"
+    api_key = settings.litellm_api_key
+    if model.startswith("gemini/") and not api_key:
+        api_key = settings.gemini_api_key
+    model_kwargs = {"reasoning_effort": "low"} if model == "gemini/gemini-3.6-flash" else {}
+    supported_params = get_supported_openai_params(model=model) or ()
+    return ChatLiteLLM(
         model=model,
-        api_key=api_key,
-        temperature=temperature,
-        timeout=timeout,
-        max_retries=3,  # The Gemini SDK counts the initial request as an attempt.
-        thinking_level="low" if model.removeprefix("models/") == "gemini-3.6-flash" else None,
+        api_key=api_key.get_secret_value() if api_key else None,
+        api_base=settings.litellm_api_base or None,
+        temperature=settings.temperature if "temperature" in supported_params else None,
+        request_timeout=settings.request_timeout_seconds,
+        max_retries=3,
+        model_kwargs=model_kwargs,
     )
+
+
+def create_litellm_router_model(settings: Settings) -> BaseChatModel:
+    path = settings.litellm_config
+    assert path is not None
+    config = safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("model_list"), list) or not config["model_list"]:
+        raise ValueError(f"В {path} нужен непустой список model_list")
+    router_settings = config.get("router_settings", {})
+    if not isinstance(router_settings, dict):
+        raise TypeError(f"В {path} router_settings должен быть YAML-словарём")
+    for deployment in config["model_list"]:
+        params = deployment["litellm_params"]
+        if params["model"].startswith("gemini/") and params.get("api_key") in (
+            None, "os.environ/GEMINI_API_KEY", "os.environ/GOOGLE_API_KEY",
+        ):
+            if not settings.gemini_api_key:
+                raise ValueError("Укажите GEMINI_API_KEY или GOOGLE_API_KEY")
+            params["api_key"] = settings.gemini_api_key.get_secret_value()
+    router_settings.setdefault("timeout", settings.request_timeout_seconds)
+    router = Router(model_list=config["model_list"], **router_settings)
+    model = ChatLiteLLMRouter(router=router)
+    if settings.litellm_model:
+        model.set_default_model(settings.litellm_model)
+    return model
 
 
 def _used_tokens(messages: Sequence[AnyMessage]) -> int:
