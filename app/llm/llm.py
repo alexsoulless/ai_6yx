@@ -98,7 +98,7 @@ def _create_chat_model_from_config(settings: Settings) -> BaseChatModel:
     config = safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(config, dict) or not isinstance(config.get("model_list"), list) or not config["model_list"]:
         raise ValueError(f"В {path} нужен непустой список model_list")
-    router_settings = config.get("router_settings", {})
+    router_settings = config.get("router_settings")
     if not isinstance(router_settings, dict):
         raise TypeError(f"В {path} router_settings должен быть YAML-словарём")
     primary_model = settings.litellm_model
