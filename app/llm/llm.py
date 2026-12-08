@@ -1,16 +1,19 @@
 import asyncio
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.outputs import ChatResult
 from langchain_core.runnables import RunnableConfig
 from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
+from langfuse import Langfuse, propagate_attributes
 from langgraph.graph.state import CompiledStateGraph
 from litellm import get_supported_openai_params
 from litellm.router import Router
@@ -45,9 +48,32 @@ class LLMService(Protocol):
     ) -> LLMReply | None: ...
 
 
+class _ChatLiteLLMWithResponseModel(ChatLiteLLM):
+    def _create_chat_result(self, response: Mapping[str, Any], **params: Any) -> ChatResult:
+        result = super()._create_chat_result(response, **params)
+        model_name = response.get("model")
+        # A routed response may echo the request alias. Use the selected deployment if known.
+        if isinstance(self, ChatLiteLLMRouter) and result.generations:
+            model_id = result.generations[0].message.response_metadata.get("model_id")
+            deployment = self.router.registry().deployment(model_id) if model_id else None
+            if deployment and (not model_name or model_name in (params.get("model"), deployment.model_name)):
+                deployment_model = deployment.litellm_params.model
+                if "*" not in deployment_model:
+                    model_name = deployment_model
+
+        # Langfuse reads this field at on_llm_end to update the generation's model.
+        if isinstance(model_name, str) and model_name:
+            result.llm_output = {**(result.llm_output or {}), "model_name": model_name}
+        return result
+
+
+class _ChatLiteLLMRouterWithResponseModel(_ChatLiteLLMWithResponseModel, ChatLiteLLMRouter):
+    pass
+
+
 def create_chat_model(settings: Settings) -> BaseChatModel:
     if settings.litellm_config is not None:
-        return create_litellm_router_model(settings)
+        return _create_chat_model_from_config(settings)
 
     model = settings.litellm_model or f"gemini/{settings.gemini_model.removeprefix('models/')}"
     api_key = settings.litellm_api_key
@@ -55,7 +81,7 @@ def create_chat_model(settings: Settings) -> BaseChatModel:
         api_key = settings.gemini_api_key
     model_kwargs = {"reasoning_effort": "low"} if model == "gemini/gemini-3.6-flash" else {}
     supported_params = get_supported_openai_params(model=model) or ()
-    return ChatLiteLLM(
+    return _ChatLiteLLMWithResponseModel(
         model=model,
         api_key=api_key.get_secret_value() if api_key else None,
         api_base=settings.litellm_api_base or None,
@@ -66,7 +92,7 @@ def create_chat_model(settings: Settings) -> BaseChatModel:
     )
 
 
-def create_litellm_router_model(settings: Settings) -> BaseChatModel:
+def _create_chat_model_from_config(settings: Settings) -> BaseChatModel:
     path = settings.litellm_config
     assert path is not None
     config = safe_load(path.read_text(encoding="utf-8"))
@@ -75,6 +101,23 @@ def create_litellm_router_model(settings: Settings) -> BaseChatModel:
     router_settings = config.get("router_settings", {})
     if not isinstance(router_settings, dict):
         raise TypeError(f"В {path} router_settings должен быть YAML-словарём")
+    primary_model = settings.litellm_model
+    fallbacks = router_settings.get("fallbacks") or []
+    if not primary_model:
+        primary_model = next((name for rule in fallbacks for name in rule if name != "*"), None)
+
+    if settings.litellm_api_base:
+        if not settings.litellm_api_key:
+            raise ValueError("Укажите LITELLM_API_KEY для LiteLLM Proxy")
+        return _ChatLiteLLMWithResponseModel(
+            model=f"litellm_proxy/{primary_model or config['model_list'][0]['model_name']}",
+            api_base=settings.litellm_api_base,
+            api_key=settings.litellm_api_key.get_secret_value(),
+            temperature=None,
+            request_timeout=settings.request_timeout_seconds,
+            max_retries=0,
+        )
+
     for deployment in config["model_list"]:
         params = deployment["litellm_params"]
         if params["model"].startswith("gemini/") and params.get("api_key") in (
@@ -85,9 +128,10 @@ def create_litellm_router_model(settings: Settings) -> BaseChatModel:
             params["api_key"] = settings.gemini_api_key.get_secret_value()
     router_settings.setdefault("timeout", settings.request_timeout_seconds)
     router = Router(model_list=config["model_list"], **router_settings)
-    model = ChatLiteLLMRouter(router=router)
-    if settings.litellm_model:
-        model.set_default_model(settings.litellm_model)
+    default_model = router.registry().all()[0]["model_name"]
+    model = _ChatLiteLLMRouterWithResponseModel(router=router, model=default_model)
+    if primary_model:
+        model.set_default_model(primary_model)
     return model
 
 
@@ -110,6 +154,7 @@ class AgentService:
         timeout: float = 120,
         max_model_calls: int = 6,
         callbacks: Sequence[BaseCallbackHandler] = (),
+        langfuse: Langfuse | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._agent = agent
@@ -119,6 +164,7 @@ class AgentService:
         self._timeout = timeout
         self._recursion_limit = 2 * max_model_calls + 3
         self._callbacks = list(callbacks)
+        self._langfuse = langfuse
         self._now = now
         self._user_locks: dict[int, asyncio.Lock] = {}
 
@@ -171,47 +217,62 @@ class AgentService:
                     "telegram_username": actor.username,
                     "prompt_version": PROMPT_VERSION,
                 },
-                run_name="freight-assistant",
+                run_name="ai-6yx",
             )
-            try:
-                history, previous_tokens = await self._prepare_history(
-                    conversation, config, telegram_chat_id, telegram_message_id,
-                )
-                async with asyncio.timeout(self._timeout):
-                    result = await self._agent.ainvoke(
-                        {
-                            "messages": [*history, HumanMessage(content=text)],
-                            "model_calls": 0,
-                            "tool_calls": 0,
-                        },
-                        config=config,
+            trace = (
+                self._langfuse.start_as_current_observation(name="telegram-turn", input=text)
+                if self._langfuse is not None else nullcontext()
+            )
+            attributes = (
+                propagate_attributes(trace_name="ai-6yx", session_id=session_id, user_id=str(actor.user_id))
+                if self._langfuse is not None else nullcontext()
+            )
+            with trace as observation, attributes:
+                try:
+                    history, previous_tokens = await self._prepare_history(
+                        conversation, config, telegram_chat_id, telegram_message_id,
                     )
-                messages = result["messages"]
-                last = messages[-1]
-                if not isinstance(last, AIMessage) or not last.text:
-                    raise RuntimeError("Модель не вернула текстовый ответ.")
-                total_tokens = _used_tokens(messages)
-                reply = LLMReply(
-                    text=last.text,
-                    processing_time_ms=round((time.perf_counter() - started) * 1000),
-                    total_tokens=total_tokens,
-                    last_tokens=max(0, total_tokens - previous_tokens),
-                )
-                committed = await self._conversations.finish_message(
-                    telegram_chat_id,
-                    telegram_message_id,
-                    pending_reply=PendingReply(actor, reply, message_thread_id),
-                    conversation_id=conversation.conversation_id,
-                    checkpoint_thread_id=config.get("configurable", {})["thread_id"],
-                )
-                return reply if committed else None
-            except asyncio.CancelledError:
-                await self._conversations.fail_message(telegram_chat_id, telegram_message_id, "INTERRUPTED")
-                raise
-            except Exception as error:
-                code = "TIMEOUT" if isinstance(error, TimeoutError) else "LLM_ERROR"
-                await self._conversations.fail_message(telegram_chat_id, telegram_message_id, code)
-                raise
+                    async with asyncio.timeout(self._timeout):
+                        result = await self._agent.ainvoke(
+                            {
+                                "messages": [*history, HumanMessage(content=text)],
+                                "model_calls": 0,
+                                "tool_calls": 0,
+                            },
+                            config=config,
+                        )
+                    messages = result["messages"]
+                    last = messages[-1]
+                    if not isinstance(last, AIMessage) or not last.text:
+                        raise RuntimeError("Модель не вернула текстовый ответ.")
+                    total_tokens = _used_tokens(messages)
+                    reply = LLMReply(
+                        text=last.text,
+                        processing_time_ms=round((time.perf_counter() - started) * 1000),
+                        total_tokens=total_tokens,
+                        last_tokens=max(0, total_tokens - previous_tokens),
+                    )
+                    committed = await self._conversations.finish_message(
+                        telegram_chat_id,
+                        telegram_message_id,
+                        pending_reply=PendingReply(actor, reply, message_thread_id),
+                        conversation_id=conversation.conversation_id,
+                        checkpoint_thread_id=config.get("configurable", {})["thread_id"],
+                    )
+                    if observation is not None and committed:
+                        observation.update(output=reply.text)
+                    return reply if committed else None
+                except asyncio.CancelledError:
+                    if observation is not None:
+                        observation.update(level="ERROR", status_message="INTERRUPTED")
+                    await self._conversations.fail_message(telegram_chat_id, telegram_message_id, "INTERRUPTED")
+                    raise
+                except Exception as error:
+                    code = "TIMEOUT" if isinstance(error, TimeoutError) else "LLM_ERROR"
+                    if observation is not None:
+                        observation.update(level="ERROR", status_message=code)
+                    await self._conversations.fail_message(telegram_chat_id, telegram_message_id, code)
+                    raise
 
     async def _prepare_history(
         self, conversation: Conversation, config: RunnableConfig, chat_id: int, message_id: int,

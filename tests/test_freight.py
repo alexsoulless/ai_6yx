@@ -9,7 +9,9 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
+import httpx
 from aiogram import Bot
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramNetworkError
@@ -18,7 +20,11 @@ from aiogram.types import Chat, Message, MessageEntity, ReplyKeyboardRemove, Use
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langfuse import Langfuse
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from litellm import ServiceUnavailableError
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from pydantic import Field, ValidationError
 
 from app.access import AccessPolicy, Actor, Role
@@ -33,10 +39,12 @@ from app.bot.handlers import (
 from app.bot.replies import ReplyDelivery
 from app.config import Settings
 from app.llm.agents import create_freight_agent
-from app.llm.llm import AgentService
+from app.llm.llm import AgentService, create_chat_model
+from app.llm.prompts import PROMPT_VERSION
 from app.llm.tools import create_freight_tools
 from app.models import LLMReply, TripFields
 from app.repositories import ConversationRepository, Database, TripRepository
+from app.tracing import create_langfuse
 
 
 class ScriptedModel(BaseChatModel):
@@ -89,9 +97,12 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.stack.aclose()
 
-    def make_service(self, *, max_model_calls=6, max_tool_calls=12, timeout=5):
+    def make_service(
+        self, *, max_model_calls=6, max_tool_calls=12, timeout=5, model: BaseChatModel | None = None,
+        callbacks=(), langfuse=None,
+    ):
         agent = create_freight_agent(
-            self.model,
+            self.model if model is None else model,
             self.saver,
             self.tools,
             max_model_calls=max_model_calls,
@@ -104,6 +115,8 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
             now=lambda: self.now,
             timeout=timeout,
             max_model_calls=max_model_calls,
+            callbacks=callbacks,
+            langfuse=langfuse,
         )
 
     async def say(self, text="Сообщение", *, user=101, username="auto", chat=None, message=1):
@@ -132,6 +145,90 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         await self.say("Да", message=3)
         self.assertEqual([m.type for m in self.model.seen[2]], ["system", "human"])
         self.assertIn("Да", self.model.seen[2][-1].text)
+
+    async def test_litellm_proxy_receives_session_and_user_on_every_model_call(self):
+        path = self.path.with_suffix(".yaml")
+        path.write_text("model_list: [{model_name: primary}]", encoding="utf-8")
+        settings = Settings(
+            _env_file=None,
+            telegram_bot_token="123:unit-test",
+            driver_telegram_username="test_driver",
+            admin_telegram_username="test_admin",
+            langfuse_public_key=f"pk-lf-{uuid4()}",
+            langfuse_secret_key="sk-lf-test",
+            litellm_config=path,
+            litellm_model="primary",
+            litellm_api_base="http://litellm.invalid/v1",
+            litellm_api_key="mock-key",
+            litellm_proxy_langfuse=True,
+        )
+        exporter = InMemorySpanExporter()
+        client = Langfuse(
+            public_key=settings.langfuse_public_key.get_secret_value(),
+            secret_key="sk-lf-test",
+            tracer_provider=TracerProvider(),
+            span_exporter=exporter,
+        )
+        self.addCleanup(client.shutdown)
+        with patch("app.tracing.Langfuse", return_value=client):
+            _, callback = create_langfuse(settings)
+        model = create_chat_model(settings)
+        self.service = self.make_service(model=model, callbacks=[callback], langfuse=client)
+        requests: list[httpx.Request] = []
+
+        async def send(_client, request: httpx.Request, **_kwargs) -> httpx.Response:
+            requests.append(request)
+            if json.loads(request.content)["messages"][-1]["content"] == "Проверка сбоя":
+                return httpx.Response(503, request=request, json={
+                    "error": {"message": "All deployments unavailable", "type": "server_error"},
+                })
+            message: dict[str, Any] = {"role": "assistant", "content": "ok"}
+            finish_reason = "stop"
+            if len(requests) == 1:
+                message.update(content=None, tool_calls=[{
+                    "id": "call-1", "type": "function", "function": {"name": "find_trips", "arguments": "{}"},
+                }])
+                finish_reason = "tool_calls"
+            return httpx.Response(200, request=request, json={
+                "model": "primary",
+                "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
+            })
+
+        with patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send):
+            await self.say("Найди рейсы")
+            await self.say("Продолжим", message=2)
+            await self.say("Другой пользователь", user=202, message=3)
+            with self.assertRaisesRegex(ServiceUnavailableError, "All deployments unavailable"):
+                await self.say("Проверка сбоя", message=4)
+
+        self.assertGreaterEqual(len(requests), 5)
+        session_ids = [json.loads(request.content)["litellm_session_id"] for request in requests]
+        self.assertEqual(session_ids[:3], [session_ids[0]] * 3)
+        self.assertNotEqual(session_ids[0], session_ids[3])
+        users = [("101", "test_driver")] * 3 + [("202", "test_admin")]
+        users.extend([("101", "test_driver")] * (len(requests) - 4))
+        for request, (user_id, username) in zip(requests, users, strict=True):
+            self.assertEqual(str(request.url), "http://litellm.invalid/v1/chat/completions")
+            self.assertEqual(request.headers["x-litellm-customer-id"], user_id)
+            self.assertEqual(request.headers["x-litellm-tags"], f"telegram_username:{username}")
+            self.assertEqual(json.loads(request.headers["x-litellm-spend-logs-metadata"]), {
+                "telegram_username": username,
+                "prompt_version": PROMPT_VERSION,
+            })
+
+        client.flush()
+        spans = exporter.get_finished_spans()
+        turns = {f"{span.context.trace_id:032x}": span for span in spans if span.name == "telegram-turn"}
+        trace_ids = [request.headers["traceparent"].split("-")[1] for request in requests]
+        self.assertEqual(trace_ids[0], trace_ids[1])
+        self.assertEqual(set(trace_ids[4:]), {trace_ids[-1]})
+        self.assertEqual(set(trace_ids), turns.keys())
+        self.assertEqual(len(turns), 4)
+        self.assertFalse(any(span.attributes.get("langfuse.observation.type") == "generation" for span in spans))
+        failed_turn = turns[trace_ids[-1]]
+        self.assertEqual(failed_turn.attributes["langfuse.observation.level"], "ERROR")
+        self.assertEqual(failed_turn.attributes["langfuse.observation.status_message"], "LLM_ERROR")
+        self.assertNotEqual(turns[trace_ids[0]].attributes.get("langfuse.observation.level"), "ERROR")
 
     async def test_restart_preserves_live_history_but_expires_old_history(self):
         self.model.replies = [

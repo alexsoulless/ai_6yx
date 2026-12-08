@@ -55,6 +55,7 @@ async def main() -> None:
                 timeout=settings.request_timeout_seconds,
                 max_model_calls=settings.max_model_calls,
                 callbacks=[callback],
+                langfuse=langfuse,
             )
             reply_delivery = ReplyDelivery(bot, conversations, access)
             reply_retries = asyncio.create_task(reply_delivery.run())

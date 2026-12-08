@@ -1,13 +1,14 @@
 import json
-from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool
+from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.llm.prompts import AGENT_PROMPT
 
@@ -27,11 +28,16 @@ def create_freight_agent(
 ) -> CompiledStateGraph:
     bound_model = model.bind_tools(tools)
     by_name = {tool.name: tool for tool in tools}
+    uses_litellm_proxy = (
+        isinstance(model, ChatLiteLLM)
+        and not isinstance(model, ChatLiteLLMRouter)
+        and (model.model_name or model.model).startswith("litellm_proxy/")
+    )
 
     async def call_model(state: AgentState, config: RunnableConfig) -> dict:
         if state["model_calls"] >= max_model_calls:
             raise RuntimeError("Превышен лимит обращений к модели.")
-        context = config["configurable"]
+        context = config.get("configurable", {})
         prompt = AGENT_PROMPT + (
             f"\n\nСерверный контекст текущей реплики: роль={context['role']}; "
             f"время сообщения={context['message_time']}; часовой пояс={context['timezone']}. "
@@ -39,16 +45,46 @@ def create_freight_agent(
             f"Доступно вызовов инструментов: {max_tool_calls - state['tool_calls']}. "
             "Для ответа после инструмента нужен ещё один вызов модели."
         )
+        model_options = {}
+        trace_metadata = config.get("metadata", {})
+        session_id = trace_metadata.get("langfuse_session_id")
+        user_id = trace_metadata.get("langfuse_user_id")
+        username = trace_metadata.get("telegram_username")
+        if (
+            uses_litellm_proxy
+            and isinstance(session_id, str)
+            and isinstance(user_id, str)
+        ):
+            model_options["extra_body"] = {"litellm_session_id": session_id}
+            headers = {
+                "x-litellm-customer-id": user_id,
+                "x-litellm-spend-logs-metadata": json.dumps(
+                    {
+                        "telegram_username": username,
+                        "prompt_version": trace_metadata.get("prompt_version"),
+                    }
+                ),
+            }
+            if isinstance(username, str) and username:
+                headers["x-litellm-tags"] = f"telegram_username:{username}"
+            TraceContextTextMapPropagator().inject(headers)
+            model_options["extra_headers"] = headers
         reply = await bound_model.ainvoke(
             [SystemMessage(content=prompt), *state["messages"]],
             config=config,
+            **model_options,
         )
-        if not isinstance(reply, AIMessage) or (not reply.text and not reply.tool_calls):
+        if not isinstance(reply, AIMessage) or (
+            not reply.text and not reply.tool_calls
+        ):
             raise RuntimeError("Модель не вернула текстовый ответ или действие.")
         return {"messages": [reply], "model_calls": state["model_calls"] + 1}
 
     async def execute_tools(state: AgentState, config: RunnableConfig) -> dict:
-        calls = state["messages"][-1].tool_calls
+        last_message = state["messages"][-1]
+        if not isinstance(last_message, AIMessage):
+            raise TypeError("Ожидалось сообщение модели с действиями.")
+        calls = last_message.tool_calls
         if state["tool_calls"] + len(calls) > max_tool_calls:
             raise RuntimeError("Превышен лимит действий на сообщение.")
         messages = []
@@ -58,7 +94,9 @@ def create_freight_agent(
                 if call["name"] not in by_name:
                     result = {"success": False, "message": "Неизвестный инструмент."}
                 else:
-                    result = await by_name[call["name"]].ainvoke(call["args"], config=config)
+                    result = await by_name[call["name"]].ainvoke(
+                        call["args"], config=config
+                    )
             except (ValueError, PermissionError) as error:
                 result = {"success": False, "message": str(error)}
             messages.append(
@@ -70,8 +108,11 @@ def create_freight_agent(
             )
         return {"messages": messages, "tool_calls": state["tool_calls"] + len(calls)}
 
-    def after_model(state: AgentState) -> Literal["tools", "__end__"]:
-        return "tools" if state["messages"][-1].tool_calls else END
+    def after_model(state: AgentState) -> str:
+        last_message = state["messages"][-1]
+        if isinstance(last_message, AIMessage) and last_message.tool_calls:
+            return "tools"
+        return END
 
     graph = StateGraph(AgentState)
     graph.add_node("model", call_model)
@@ -79,4 +120,4 @@ def create_freight_agent(
     graph.add_edge(START, "model")
     graph.add_conditional_edges("model", after_model)
     graph.add_edge("tools", "model")
-    return graph.compile(checkpointer=checkpointer, name="freight_assistant")
+    return graph.compile(checkpointer=checkpointer, name="ai_6yx")

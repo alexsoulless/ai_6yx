@@ -158,7 +158,7 @@ async def llm_message(
                 telegram_username=message.from_user.username, # type: ignore
                 telegram_message_id=message.message_id,
                 text=message.text,
-                message_time=message.date,
+                message_time=datetime.fromtimestamp(message.date.timestamp(), UTC),
                 received_at=received_at,
                 message_thread_id=(
                     message.message_thread_id if message.is_topic_message else None

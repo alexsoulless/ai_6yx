@@ -1,4 +1,3 @@
-# Квоты проекта из Google AI Studio. Полночь Pacific — 08:00 UTC зимой и 07:00 UTC летом.
 model_list:
   - model_name: gemma-4-26b-a4b-it
     litellm_params:
@@ -74,15 +73,6 @@ model_list:
       rpd: 20
       daily_reset_time: "08:00"
 
-  - model_name: gemini-robotics-er-2-preview
-    litellm_params:
-      model: gemini/gemini-robotics-er-2-preview
-      api_key: os.environ/GEMINI_API_KEY
-      rpm: 5
-      tpm: 250000
-      rpd: 20
-      daily_reset_time: "08:00"
-
   - model_name: gemma-4-31b-it
     litellm_params:
       model: gemini/gemma-4-31b-it
@@ -114,9 +104,13 @@ model_list:
     model_info:
       mode: embedding
 
+litellm_settings:
+  callbacks: [langfuse_otel]
+
 router_settings:
   optional_pre_call_checks:
     - enforce_model_rate_limits
   num_retries: 0
-  # fallbacks:
-  #   - freight: [gemini-3.5-flash-lite]
+  fallbacks:
+    # Слева основная модель бота, справа резерв в порядке попыток.
+    - gemma-4-26b-a4b-it: [gemma-4-31b-it, gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite]
