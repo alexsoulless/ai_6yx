@@ -23,6 +23,7 @@ services:
       - "${LITELLM_BIND:-}${LITELLM_PORT:-4000}:4000"
     environment:
       GEMINI_API_KEY: ${GEMINI_API_KEY:?set it in .env}
+      POLZAAI_API_KEY: ${POLZAAI_API_KEY:?set it in .env}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set it in data/litellm/.env}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set it in data/litellm/.env}
       DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:-litellm}@db:5432/litellm

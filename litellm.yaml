@@ -104,6 +104,30 @@ model_list:
     model_info:
       mode: embedding
 
+  - model_name: gpt-oss-120b
+    litellm_params:
+      model: openai/openai/gpt-oss-120b
+      api_base: https://polza.ai/api/v1
+      api_key: os.environ/POLZAAI_API_KEY
+
+  - model_name: deepseek-v4-flash
+    litellm_params:
+      model: openai/deepseek/deepseek-v4-flash
+      api_base: https://polza.ai/api/v1
+      api_key: os.environ/POLZAAI_API_KEY
+
+  - model_name: glm-5.3-flash
+    litellm_params:
+      model: openai/z-ai/glm-5.3-flash
+      api_base: https://polza.ai/api/v1
+      api_key: os.environ/POLZAAI_API_KEY
+
+  - model_name: qwen4-35b-a3b
+    litellm_params:
+      model: openai/qwen/qwen4-35b-a3b
+      api_base: https://polza.ai/api/v1
+      api_key: os.environ/POLZAAI_API_KEY
+
 litellm_settings:
   callbacks: [langfuse_otel]
 
@@ -112,5 +136,19 @@ router_settings:
     - enforce_model_rate_limits
   num_retries: 0
   fallbacks:
-    # Слева основная модель бота, справа резерв в порядке попыток.
-    - gemma-4-26b-a4b-it: [gemma-4-31b-it, gemini-3.8-flash, gemini-3.6-flash, gemini-3.5-flash-lite, gemini-3.1-flash-lite]
+    - qwen4-35b-a3b:
+        [
+          deepseek-v4-flash,
+          glm-5.3-flash,
+          gpt-oss-120b,
+          gemma-4-26b-a4b-it
+        ]
+
+    - gemma-4-26b-a4b-it:
+        [
+          gemma-4-31b-it,
+          gemini-3.8-flash,
+          gemini-3.6-flash,
+          gemini-3.5-flash-lite,
+          gemini-3.1-flash-lite,
+        ]
