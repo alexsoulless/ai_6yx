@@ -168,8 +168,22 @@ docker compose --env-file .env --env-file data/litellm/.env -f docker-compose.ym
 
 Бот берёт имя основной модели из `litellm.yaml` и отправляет запрос в Proxy.
 Proxy применяет настройки резерва из того же файла и пишет логи запросов в Postgres.
-После нового сообщения боту откройте **Logs** в интерфейсе Proxy (`http://localhost:4000/ui`
-при порте по умолчанию).
+В **Logs → Sessions** интерфейса Proxy (`http://localhost:4000/ui` при порте по умолчанию)
+найдите тот же Session ID, что и в Langfuse. В `spend_logs_metadata` есть `message_id`
+конкретной реплики, `langfuse_trace_id` и номер вызова модели `model_call` в этой реплике.
+
+История переходов на резервные модели хранится в логах LiteLLM. Например, для сообщения
+`telegram:123456:42`:
+
+```powershell
+docker compose --env-file .env --env-file data/litellm/.env -f docker-compose.yml -f docker-compose.litellm.yml logs litellm 2>&1 |
+    Select-String 'litellm_fallback.*"message_id": "telegram:123456:42"'
+```
+
+Каждое событие `litellm_fallback` содержит исходную и резервную модели, результат перехода,
+тип ошибки, вызвавшей переход, и `litellm_call_id` вызова Proxy. При вложенных переходах
+`fallback_depth` показывает глубину, а `outcome` — результат всей ветки, включая её
+резервные модели. С локальным LiteLLM Router эти события пишутся в лог процесса бота.
 
 ## Что работает
 
@@ -250,12 +264,16 @@ Telegram показывает общее сообщение об ошибке. �
 отображается в поле User ID, а имя пользователя в метаданных `telegram_username`.
 Доступ к этим данным определяется правами в проекте Langfuse.
 
-При запуске с `docker-compose.litellm.yml` в трейсе `ai-6yx` видны отдельные
-попытки LiteLLM Proxy. Неудачная попытка помечается `ERROR`, а после успешного
-fallback в том же трейсе видна модель, которая ответила. Если бот завершил
-обработку с ошибкой или по таймауту, `ERROR` будет у корневой записи `telegram-turn`.
-Proxy передаёт модель, токены, время и статус вызова. Тексты реплики и ответа
-логирует бот.
+Трейс `ai-6yx` показывает путь текстового сообщения: обработчик Telegram,
+загрузка истории, шаги агента, вызовы модели и инструментов, сохранение ответа
+и попытка отправки.
+При сбое модели или таймауте причина видна в статусе `telegram-turn`.
+
+В Langfuse и LiteLLM один и тот же `session_id` объединяет реплики диалога до
+таймаута или `/reset`. В Langfuse метаданные содержат `thread_id` в формате
+`telegram:<chat_id>:<session_id>`. Отдельную реплику связывает общий `message_id`
+в формате `telegram:<chat_id>:<message_id_в_Telegram>`. Все вызовы модели для этой
+реплики используют тот же `message_id` и различаются по `model_call`.
 
 ## Проверки
 

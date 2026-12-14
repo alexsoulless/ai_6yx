@@ -86,7 +86,22 @@ class ModelTracingTests(unittest.IsolatedAsyncioTestCase):
             path = Path(directory) / "litellm.yaml"
             path.write_text(json.dumps(config), encoding="utf-8")
             model = self.create_model(name="primary", config=path)
-        await self.assert_traced_model(model, "openai/gpt-4o-mini")
+        with self.assertLogs("LiteLLM Router", level="INFO") as router_logs:
+            await self.assert_traced_model(
+                model, "openai/gpt-4o-mini",
+                litellm_metadata={"session_id": "test-conversation", "message_id": "telegram:101:1", "model_call": 1},
+            )
+        event, = [
+            json.loads(record.getMessage().removeprefix("litellm_fallback "))
+            for record in router_logs.records if record.getMessage().startswith("litellm_fallback ")
+        ]
+        self.assertEqual(event["session_id"], "test-conversation")
+        self.assertEqual(event["message_id"], "telegram:101:1")
+        self.assertEqual(event["model_call"], 1)
+        self.assertEqual(event["from_model"], "primary")
+        self.assertEqual(event["to_model"], "fallback")
+        self.assertEqual(event["outcome"], "success")
+        self.assertEqual(event["trigger_status_code"], 429)
 
     @staticmethod
     def response(model):

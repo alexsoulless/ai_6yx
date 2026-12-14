@@ -24,6 +24,11 @@ class Conversation:
     is_new: bool
     unanswered: tuple[UnansweredMessage, ...] = ()
 
+    @property
+    def session_id(self) -> str:
+        # A recovered checkpoint can use a new execution thread within the same session.
+        return self.conversation_id.partition("/")[0].rsplit(":", 1)[-1]
+
 
 @dataclass(frozen=True)
 class PendingReply:
@@ -98,7 +103,7 @@ class ConversationRepository:
                 timeout = int((await cursor.fetchone())[0])
             last = datetime.fromisoformat(row["last_user_at"]) if row else now
             is_new = control == "reset" or row is None or lost_input or (now - last).total_seconds() >= timeout
-            conversation_id = self._new_id(chat_id, user_id) if is_new else row["conversation_id"]
+            conversation_id = self._new_id(chat_id) if is_new else row["conversation_id"]
             await db.execute(
                 """INSERT INTO conversation_sessions VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (chat_id, user_id) DO UPDATE SET
@@ -238,5 +243,5 @@ class ConversationRepository:
             await db.commit()
 
     @staticmethod
-    def _new_id(chat_id: int, user_id: int) -> str:
-        return f"telegram:{chat_id}:{user_id}:{uuid4().hex}"
+    def _new_id(chat_id: int) -> str:
+        return f"telegram:{chat_id}:{uuid4().hex}"

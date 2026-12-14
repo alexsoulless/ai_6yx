@@ -15,16 +15,18 @@ from langchain_core.runnables import RunnableConfig
 from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
 from langfuse import Langfuse, propagate_attributes
 from langgraph.graph.state import CompiledStateGraph
-from litellm import get_supported_openai_params
+from litellm import get_supported_openai_params, logging_callback_manager
 from litellm.router import Router
 from yaml import safe_load
 
 from app.access import AccessPolicy
 from app.config import Settings
+from app.llm.fallback_logging import fallback_logger
 from app.llm.prompts import PROMPT_VERSION
 from app.models import LLMReply
 from app.repositories import ConversationRepository
 from app.repositories.conversations import Conversation, PendingReply
+from app.tracing import telegram_message_key
 
 _FAILURE_DESCRIPTIONS = {
     "LLM_ERROR": "Обработка завершилась ошибкой до отправки ответа.",
@@ -128,6 +130,7 @@ def _create_chat_model_from_config(settings: Settings) -> BaseChatModel:
             params["api_key"] = settings.gemini_api_key.get_secret_value()
     router_settings.setdefault("timeout", settings.request_timeout_seconds)
     router = Router(model_list=config["model_list"], **router_settings)
+    logging_callback_manager.add_litellm_callback(fallback_logger)
     default_model = router.registry().all()[0]["model_name"]
     model = _ChatLiteLLMRouterWithResponseModel(router=router, model=default_model)
     if primary_model:
@@ -197,7 +200,16 @@ class AgentService:
             if conversation is None:
                 return None
             started = time.perf_counter()
-            session_id = conversation.conversation_id.split("/", 1)[0].rsplit(":", 1)[-1]
+            session_id = conversation.session_id
+            trace_metadata = {
+                # Export the logical thread; legacy checkpoint keys keep their stored format.
+                "thread_id": f"telegram:{telegram_chat_id}:{session_id}",
+                "message_id": telegram_message_key(telegram_chat_id, telegram_message_id),
+                "telegram_chat_id": telegram_chat_id,
+                "telegram_message_id": telegram_message_id,
+                "telegram_username": actor.username,
+                "prompt_version": PROMPT_VERSION,
+            }
             config = RunnableConfig(
                 callbacks=self._callbacks,
                 recursion_limit=self._recursion_limit,
@@ -212,10 +224,9 @@ class AgentService:
                     "timezone": str(self._timezone),
                 },
                 metadata={
+                    **trace_metadata,
                     "langfuse_session_id": session_id,
                     "langfuse_user_id": str(actor.user_id),
-                    "telegram_username": actor.username,
-                    "prompt_version": PROMPT_VERSION,
                 },
                 run_name="ai-6yx",
             )
@@ -224,14 +235,24 @@ class AgentService:
                 if self._langfuse is not None else nullcontext()
             )
             attributes = (
-                propagate_attributes(trace_name="ai-6yx", session_id=session_id, user_id=str(actor.user_id))
+                propagate_attributes(
+                    trace_name="ai-6yx", session_id=session_id, user_id=str(actor.user_id), metadata=trace_metadata,
+                )
                 if self._langfuse is not None else nullcontext()
             )
-            with trace as observation, attributes:
+            # Stamp the active Telegram request as well as the agent observations.
+            with attributes, trace as observation:
+                if observation is not None:
+                    config["metadata"]["langfuse_trace_id"] = observation.trace_id
                 try:
-                    history, previous_tokens = await self._prepare_history(
-                        conversation, config, telegram_chat_id, telegram_message_id,
+                    load_history = (
+                        observation.start_as_current_observation(name="load-conversation-history")
+                        if observation is not None else nullcontext()
                     )
+                    with load_history:
+                        history, previous_tokens = await self._prepare_history(
+                            conversation, config, telegram_chat_id, telegram_message_id,
+                        )
                     async with asyncio.timeout(self._timeout):
                         result = await self._agent.ainvoke(
                             {
@@ -252,13 +273,18 @@ class AgentService:
                         total_tokens=total_tokens,
                         last_tokens=max(0, total_tokens - previous_tokens),
                     )
-                    committed = await self._conversations.finish_message(
-                        telegram_chat_id,
-                        telegram_message_id,
-                        pending_reply=PendingReply(actor, reply, message_thread_id),
-                        conversation_id=conversation.conversation_id,
-                        checkpoint_thread_id=config.get("configurable", {})["thread_id"],
+                    save_reply = (
+                        observation.start_as_current_observation(name="save-reply")
+                        if observation is not None else nullcontext()
                     )
+                    with save_reply:
+                        committed = await self._conversations.finish_message(
+                            telegram_chat_id,
+                            telegram_message_id,
+                            pending_reply=PendingReply(actor, reply, message_thread_id),
+                            conversation_id=conversation.conversation_id,
+                            checkpoint_thread_id=config.get("configurable", {})["thread_id"],
+                        )
                     if observation is not None and committed:
                         observation.update(output=reply.text)
                     return reply if committed else None

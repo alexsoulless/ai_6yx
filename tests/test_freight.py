@@ -34,6 +34,7 @@ from app.bot.handlers import (
     PROCESSING_MESSAGE,
     AccessMiddleware,
     llm_message,
+    reset_history,
     router,
 )
 from app.bot.replies import ReplyDelivery
@@ -146,9 +147,9 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m.type for m in self.model.seen[2]], ["system", "human"])
         self.assertIn("Да", self.model.seen[2][-1].text)
 
-    async def test_litellm_proxy_receives_session_and_user_on_every_model_call(self):
+    async def test_telegram_trace_matches_litellm_session_for_every_model_call(self):
         path = self.path.with_suffix(".yaml")
-        path.write_text("model_list: [{model_name: primary}]", encoding="utf-8")
+        path.write_text("model_list: [{model_name: primary}]\nrouter_settings: {}\n", encoding="utf-8")
         settings = Settings(
             _env_file=None,
             telegram_bot_token="123:unit-test",
@@ -160,7 +161,6 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
             litellm_model="primary",
             litellm_api_base="http://litellm.invalid/v1",
             litellm_api_key="mock-key",
-            litellm_proxy_langfuse=True,
         )
         exporter = InMemorySpanExporter()
         client = Langfuse(
@@ -194,41 +194,103 @@ class FreightTests(unittest.IsolatedAsyncioTestCase):
                 "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
             })
 
-        with patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send):
-            await self.say("Найди рейсы")
+        bot = Bot(token="123456789:test-token")
+        self.addAsyncCleanup(bot.session.close)
+        message = Message(
+            message_id=1,
+            date=self.now,
+            chat=Chat(id=101, type=ChatType.PRIVATE),
+            from_user=User(id=101, username="test_driver", is_bot=False, first_name="User"),
+            text="Найди рейсы",
+        ).as_(bot)
+        delivery = ReplyDelivery(bot, self.conversations, self.access)
+        legacy_session = uuid4().hex
+        with (
+            patch.object(httpx.AsyncClient, "send", autospec=True, side_effect=send),
+            patch.object(bot.session, "make_request", new=AsyncMock(return_value=message)),
+        ):
+            with patch.object(
+                ConversationRepository, "_new_id", return_value=f"telegram:101:101:{legacy_session}",
+            ):
+                await llm_message(message, self.service, self.now, delivery, langfuse=client)
             await self.say("Продолжим", message=2)
-            await self.say("Другой пользователь", user=202, message=3)
+            await self.say("Другой пользователь", user=202, message=1)
             with self.assertRaisesRegex(ServiceUnavailableError, "All deployments unavailable"):
-                await self.say("Проверка сбоя", message=4)
-
-        self.assertGreaterEqual(len(requests), 5)
-        session_ids = [json.loads(request.content)["litellm_session_id"] for request in requests]
-        self.assertEqual(session_ids[:3], [session_ids[0]] * 3)
-        self.assertNotEqual(session_ids[0], session_ids[3])
-        users = [("101", "test_driver")] * 3 + [("202", "test_admin")]
-        users.extend([("101", "test_driver")] * (len(requests) - 4))
-        for request, (user_id, username) in zip(requests, users, strict=True):
-            self.assertEqual(str(request.url), "http://litellm.invalid/v1/chat/completions")
-            self.assertEqual(request.headers["x-litellm-customer-id"], user_id)
-            self.assertEqual(request.headers["x-litellm-tags"], f"telegram_username:{username}")
-            self.assertEqual(json.loads(request.headers["x-litellm-spend-logs-metadata"]), {
-                "telegram_username": username,
-                "prompt_version": PROMPT_VERSION,
-            })
+                await self.say("Проверка сбоя", message=3)
+            await self.say("Восстановление", message=4)
+            self.now += timedelta(seconds=1800)
+            await self.say("По таймауту", message=5)
+            await reset_history(
+                message.model_copy(update={"message_id": 6, "text": "/reset"}),
+                self.conversations,
+                self.access.require(101, "test_driver"),
+                self.now,
+            )
+            await self.say("После сброса", message=7)
 
         client.flush()
         spans = exporter.get_finished_spans()
-        turns = {f"{span.context.trace_id:032x}": span for span in spans if span.name == "telegram-turn"}
-        trace_ids = [request.headers["traceparent"].split("-")[1] for request in requests]
-        self.assertEqual(trace_ids[0], trace_ids[1])
-        self.assertEqual(set(trace_ids[4:]), {trace_ids[-1]})
-        self.assertEqual(set(trace_ids), turns.keys())
-        self.assertEqual(len(turns), 4)
-        self.assertFalse(any(span.attributes.get("langfuse.observation.type") == "generation" for span in spans))
-        failed_turn = turns[trace_ids[-1]]
+        turns = {
+            json.loads(span.attributes["langfuse.trace.metadata.message_id"]): span
+            for span in spans if span.name == "telegram-turn"
+        }
+        calls_by_message: dict[str, list[int]] = {}
+        for request in requests:
+            body = json.loads(request.content)
+            metadata = json.loads(request.headers["x-litellm-spend-logs-metadata"])
+            message_id = metadata["message_id"]
+            user_id, username = ("202", "test_admin") if message_id == "telegram:202:1" else ("101", "test_driver")
+            self.assertEqual(str(request.url), "http://litellm.invalid/v1/chat/completions")
+            self.assertEqual(request.headers["x-litellm-customer-id"], user_id)
+            self.assertEqual(request.headers["x-litellm-tags"], f"telegram_username:{username}")
+            self.assertEqual(metadata["telegram_username"], username)
+            self.assertEqual(metadata["prompt_version"], PROMPT_VERSION)
+            turn = turns[message_id]
+            self.assertEqual(metadata["langfuse_trace_id"], f"{turn.context.trace_id:032x}")
+            self.assertEqual(body["litellm_session_id"], turn.attributes["session.id"])
+            if message_id == "telegram:101:2":
+                self.assertIn("Найди рейсы", [item["content"] for item in body["messages"] if item["role"] == "user"])
+            calls_by_message.setdefault(message_id, []).append(metadata["model_call"])
+        self.assertEqual(calls_by_message.keys(), turns.keys())
+        self.assertEqual(calls_by_message.pop("telegram:101:1"), [1, 2])
+        self.assertEqual(set(calls_by_message.pop("telegram:101:3")), {1})
+        self.assertTrue(all(calls == [1] for calls in calls_by_message.values()))
+
+        same_session = {turns[f"telegram:101:{i}"].attributes["session.id"] for i in range(1, 5)}
+        self.assertEqual(same_session, {legacy_session})
+        distinct_messages = ("telegram:101:1", "telegram:202:1", "telegram:101:5", "telegram:101:7")
+        self.assertEqual(len({turns[key].attributes["session.id"] for key in distinct_messages}), 4)
+        async with (
+            self.db.connect() as db,
+            db.execute("SELECT conversation_id FROM conversation_sessions WHERE chat_id = 101") as cursor,
+        ):
+            new_thread_id = (await cursor.fetchone())[0]
+        self.assertEqual(new_thread_id, f"telegram:101:{turns['telegram:101:7'].attributes['session.id']}")
+        first_turn = turns["telegram:101:1"]
+        self.assertNotEqual(first_turn.context.trace_id, turns["telegram:101:2"].context.trace_id)
+        request_span, = [span for span in spans if span.name == "telegram-request"]
+        reply_span, = [span for span in spans if span.name == "telegram-reply-attempt"]
+        self.assertEqual(first_turn.parent.span_id, request_span.context.span_id)
+        self.assertEqual(reply_span.parent.span_id, request_span.context.span_id)
+        self.assertEqual(request_span.attributes["session.id"], legacy_session)
+        first_trace = [span for span in spans if span.context.trace_id == request_span.context.trace_id]
+        self.assertLessEqual(
+            {"load-conversation-history", "find_trips", "save-reply"}, {span.name for span in first_trace},
+        )
+        generations = [
+            span for span in first_trace if span.attributes.get("langfuse.observation.type") == "generation"
+        ]
+        self.assertCountEqual(
+            [json.loads(span.attributes["langfuse.observation.metadata.model_call"]) for span in generations], [1, 2],
+        )
+        self.assertEqual(
+            {json.loads(span.attributes["langfuse.observation.metadata.thread_id"]) for span in generations},
+            {f"telegram:101:{legacy_session}"},
+        )
+        failed_turn = turns["telegram:101:3"]
         self.assertEqual(failed_turn.attributes["langfuse.observation.level"], "ERROR")
         self.assertEqual(failed_turn.attributes["langfuse.observation.status_message"], "LLM_ERROR")
-        self.assertNotEqual(turns[trace_ids[0]].attributes.get("langfuse.observation.level"), "ERROR")
+        self.assertNotEqual(first_turn.attributes.get("langfuse.observation.level"), "ERROR")
 
     async def test_restart_preserves_live_history_but_expires_old_history(self):
         self.model.replies = [

@@ -66,6 +66,7 @@ async def main() -> None:
                     conversations=conversations,
                     access_policy=access,
                     reply_delivery=reply_delivery,
+                    langfuse=langfuse,
                     polling_timeout=settings.polling_timeout,
                     close_bot_session=False,
                 )

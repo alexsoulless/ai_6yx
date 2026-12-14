@@ -8,7 +8,6 @@ from langchain_litellm import ChatLiteLLM, ChatLiteLLMRouter
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.llm.prompts import AGENT_PROMPT
 
@@ -50,6 +49,11 @@ def create_freight_agent(
         session_id = trace_metadata.get("langfuse_session_id")
         user_id = trace_metadata.get("langfuse_user_id")
         username = trace_metadata.get("telegram_username")
+        model_call = state["model_calls"] + 1
+        correlation: dict[str, int | str] = {"model_call": model_call}
+        for key in ("message_id", "langfuse_trace_id"):
+            if isinstance(value := trace_metadata.get(key), str):
+                correlation[key] = value
         if (
             uses_litellm_proxy
             and isinstance(session_id, str)
@@ -60,6 +64,7 @@ def create_freight_agent(
                 "x-litellm-customer-id": user_id,
                 "x-litellm-spend-logs-metadata": json.dumps(
                     {
+                        **correlation,
                         "telegram_username": username,
                         "prompt_version": trace_metadata.get("prompt_version"),
                     }
@@ -67,18 +72,19 @@ def create_freight_agent(
             }
             if isinstance(username, str) and username:
                 headers["x-litellm-tags"] = f"telegram_username:{username}"
-            TraceContextTextMapPropagator().inject(headers)
             model_options["extra_headers"] = headers
+        elif isinstance(model, ChatLiteLLMRouter) and isinstance(session_id, str):
+            model_options["litellm_metadata"] = {"session_id": session_id, **correlation}
         reply = await bound_model.ainvoke(
             [SystemMessage(content=prompt), *state["messages"]],
-            config=config,
+            config={**config, "metadata": {**trace_metadata, "model_call": model_call}},
             **model_options,
         )
         if not isinstance(reply, AIMessage) or (
             not reply.text and not reply.tool_calls
         ):
             raise RuntimeError("Модель не вернула текстовый ответ или действие.")
-        return {"messages": [reply], "model_calls": state["model_calls"] + 1}
+        return {"messages": [reply], "model_calls": model_call}
 
     async def execute_tools(state: AgentState, config: RunnableConfig) -> dict:
         last_message = state["messages"][-1]

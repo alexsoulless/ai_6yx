@@ -29,7 +29,6 @@ class Settings(BaseSettings):
     litellm_model: str | None = None
     litellm_api_key: SecretStr | None = None
     litellm_api_base: str | None = None
-    litellm_proxy_langfuse: bool = False
     temperature: float = Field(default=0.2, ge=0, le=2)
     polling_timeout: int = Field(default=10, gt=0)
     request_timeout_seconds: float = Field(default=120, gt=0)

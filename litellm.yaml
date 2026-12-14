@@ -129,12 +129,12 @@ model_list:
       api_key: os.environ/POLZAAI_API_KEY
 
 litellm_settings:
-  callbacks: [langfuse_otel]
+  callbacks: [app.llm.fallback_logging.fallback_logger]
 
 router_settings:
   optional_pre_call_checks:
     - enforce_model_rate_limits
-  num_retries: 0
+  num_retries: 3
   fallbacks:
     - qwen4-35b-a3b:
         [

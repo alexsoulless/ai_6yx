@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any, override
 
@@ -9,11 +10,13 @@ from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.types import ErrorEvent, Message, ReplyKeyboardRemove, TelegramObject
 from aiogram.utils.chat_action import ChatActionSender
+from langfuse import Langfuse, propagate_attributes
 
 from app.access import AccessPolicy, Actor, Role
 from app.bot.replies import ReplyDelivery
 from app.llm.llm import LLMService
 from app.repositories import ConversationRepository
+from app.tracing import telegram_message_key
 
 logger = logging.getLogger(__name__)
 router = Router(name="llm-bot")
@@ -124,68 +127,91 @@ async def llm_message(
     llm_service: LLMService,
     received_at: datetime,
     reply_delivery: ReplyDelivery,
+    langfuse: Langfuse | None = None,
 ) -> None:
-    if message.text is None:
+    sender = message.from_user
+    if message.text is None or sender is None:
         return
 
-    processing_message: Message | None = None
-
-    try:
-        processing_message = await message.answer(PROCESSING_MESSAGE)
-    except Exception as error:  # noqa: BLE001 - a status message is optional
-        logger.warning(
-            "Failed to send the processing message (%s)",
-            type(error).__name__,
-            extra={"telegram_chat_id": message.chat.id},
-        )
-
-    try:
-        bot = message.bot
-        if bot is None:
-            logger.warning(
-                "Bot is unavailable for typing indicator",
-                extra={"telegram_chat_id": message.chat.id},
-            )
-            return
-
-        async with ChatActionSender.typing(
-            bot=bot,
-            chat_id=message.chat.id,
-        ):
-            await llm_service.answer(
-                telegram_chat_id=message.chat.id,
-                telegram_user_id=message.from_user.id, # type: ignore
-                telegram_username=message.from_user.username, # type: ignore
-                telegram_message_id=message.message_id,
-                text=message.text,
-                message_time=datetime.fromtimestamp(message.date.timestamp(), UTC),
-                received_at=received_at,
-                message_thread_id=(
-                    message.message_thread_id if message.is_topic_message else None
-                ),
-            )
-            await reply_delivery.send(
-                message.chat.id, message.message_id, sender=message.from_user
-            )
-    except Exception:
-        logger.exception(
-            "Failed to process a user message",
-            extra={
-                "telegram_user_id": message.from_user.id if message.from_user else None,
-                "telegram_chat_id": message.chat.id,
+    chat_id, message_id = message.chat.id, message.message_id
+    trace = (
+        langfuse.start_as_current_observation(name="telegram-request", input=message.text)
+        if langfuse is not None else nullcontext()
+    )
+    attributes = (
+        propagate_attributes(
+            trace_name="ai-6yx",
+            user_id=str(sender.id),
+            metadata={
+                "message_id": telegram_message_key(chat_id, message_id),
+                "telegram_chat_id": chat_id,
+                "telegram_message_id": message_id,
             },
         )
-        await send_error_message(message)
-    finally:
-        if processing_message is not None:
-            try:
-                await processing_message.delete()
-            except Exception:
-                logger.warning(
-                    "Failed to delete the processing message",
-                    exc_info=True,
-                    extra={"telegram_chat_id": message.chat.id},
+        if langfuse is not None else nullcontext()
+    )
+    with trace as observation, attributes:
+        processing_message: Message | None = None
+        try:
+            processing_message = await message.answer(PROCESSING_MESSAGE)
+        except Exception as error:  # noqa: BLE001 - a status message is optional
+            logger.warning(
+                "Failed to send the processing message (%s)",
+                type(error).__name__,
+                extra={"telegram_chat_id": chat_id},
+            )
+
+        try:
+            bot = message.bot
+            if bot is None:
+                logger.warning("Bot is unavailable for typing indicator", extra={"telegram_chat_id": chat_id})
+                return
+
+            async with ChatActionSender.typing(bot=bot, chat_id=chat_id):
+                reply = await llm_service.answer(
+                    telegram_chat_id=chat_id,
+                    telegram_user_id=sender.id,
+                    telegram_username=sender.username,
+                    telegram_message_id=message_id,
+                    text=message.text,
+                    message_time=datetime.fromtimestamp(message.date.timestamp(), UTC),
+                    received_at=received_at,
+                    message_thread_id=message.message_thread_id if message.is_topic_message else None,
                 )
+                if observation is not None and reply is not None:
+                    observation.update(output=reply.text)
+                delivery = (
+                    observation.start_as_current_observation(name="telegram-reply-attempt")
+                    if observation is not None else nullcontext()
+                )
+                with delivery:
+                    await reply_delivery.send(chat_id, message_id, sender=sender)
+        except asyncio.CancelledError:
+            if observation is not None:
+                observation.update(level="ERROR", status_message="INTERRUPTED")
+            raise
+        except Exception:
+            if observation is not None:
+                observation.update(level="ERROR", status_message="PROCESSING_ERROR")
+            logger.exception(
+                "Failed to process a user message",
+                extra={
+                    "telegram_user_id": sender.id,
+                    "telegram_chat_id": chat_id,
+                    "telegram_message_id": message_id,
+                },
+            )
+            await send_error_message(message)
+        finally:
+            if processing_message is not None:
+                try:
+                    await processing_message.delete()
+                except Exception:
+                    logger.warning(
+                        "Failed to delete the processing message",
+                        exc_info=True,
+                        extra={"telegram_chat_id": chat_id},
+                    )
 
 
 @router.message(F.chat.type == ChatType.PRIVATE)

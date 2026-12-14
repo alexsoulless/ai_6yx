@@ -6,17 +6,16 @@ services:
       LITELLM_CONFIG: litellm.yaml
       LITELLM_API_BASE: http://litellm:4000/v1
       LITELLM_API_KEY: ${LITELLM_BOT_KEY:?set it in data/litellm/.env}
-      LITELLM_PROXY_LANGFUSE: "true"
     depends_on:
       litellm:
         condition: service_healthy
 
   litellm:
-    # LiteLLM 1.112.2 includes OTel v2 spans for failed provider attempts.
     image: docker.litellm.ai/berriai/litellm@sha256:3c608333c550304e7fbfa2bcfc0cb9d6a901bba99d9b797d0ea1e3dcb268ed6f
     command: ["--config", "/app/litellm.yaml"]
     volumes:
       - ./litellm.yaml:/app/litellm.yaml:ro
+      - ./app/llm/fallback_logging.py:/app/app/llm/fallback_logging.py:ro
     ports:
       # LITELLM_BIND is empty by default, so this stays "4000:4000". The quickstart
       # script sets it to "127.0.0.1:" so new installs listen on this machine only.
@@ -28,12 +27,7 @@ services:
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set it in data/litellm/.env}
       DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD:-litellm}@db:5432/litellm
       STORE_MODEL_IN_DB: "False"
-      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:?set it in .env}
-      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:?set it in .env}
-      LANGFUSE_HOST: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
-      LITELLM_OTEL_V2: "true"
-      LITELLM_OTEL_LANGFUSE_SPAN_SCOPE: llm_only
-      OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT: no_content
+      LITELLM_LOG: INFO
     depends_on:
       db:
         condition: service_healthy
